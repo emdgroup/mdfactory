@@ -155,33 +155,52 @@ def format_report(trials: list[Trial], rec: Recommendation, production_ns: float
     return "\n".join(lines)
 
 
-def freeze_config(slurm_yaml: Path, rec: Recommendation, output: Path, sim_dir: Path) -> Path:
-    """Write ``slurm_yaml`` with the recommended allocation to ``output``.
+def write_campaign_config(
+    slurm_yaml: Path, fields: dict[str, object], output: Path, header: str
+) -> Path:
+    """Write ``slurm_yaml`` with ``fields`` applied to ``output``.
 
-    The user's file is never modified. Per-stage ``cpus_per_node`` overrides are
-    dropped because they would replace the benchmarked core count.
+    The input file is never modified. Top-level fields replace their
+    counterparts; an ``environment`` mapping merges with the user's. Per-stage
+    ``cpus_per_node`` overrides are dropped because they would replace the
+    benchmarked core count.
     """
     if output.resolve() == slurm_yaml.resolve():
         raise BenchmarkError(f"Refusing to overwrite the input config {slurm_yaml}.")
     data = yaml.safe_load(slurm_yaml.read_text()) or {}
-    data.update(campaign_fields(rec))
+    fields = dict(fields)
+    environment = fields.pop("environment", None)
+    data.update(fields)
+    if environment:
+        data["environment"] = {**data.get("environment", {}), **environment}
     overrides = {
-        stage: {k: v for k, v in fields.items() if k != "cpus_per_node"}
-        for stage, fields in data.pop("stage_overrides", {}).items()
+        stage: {k: v for k, v in values.items() if k != "cpus_per_node"}
+        for stage, values in data.pop("stage_overrides", {}).items()
     }
     if any(overrides.values()):
-        data["stage_overrides"] = {stage: f for stage, f in overrides.items() if f}
+        data["stage_overrides"] = {stage: values for stage, values in overrides.items() if values}
 
     from mdfactory.orchestration.config import SlurmExecutorConfig
 
     SlurmExecutorConfig.model_validate(data)
+    output.write_text(header + yaml.safe_dump(data, sort_keys=False))
+    return output
+
+
+def freeze_config(slurm_yaml: Path, rec: Recommendation, output: Path, sim_dir: Path) -> Path:
+    """Write ``slurm_yaml`` with the recommended allocation to ``output``."""
     header = (
         f"# Written by mdfactory benchmark on {date.today()} from {sim_dir}\n"
         f"# {rec.cpus} CPUs/simulation: {rec.ns_per_day:.2f} ns/day, "
         f"{rec.efficiency:.0%} parallel efficiency\n"
     )
-    output.write_text(header + yaml.safe_dump(data, sort_keys=False))
-    return output
+    return write_campaign_config(slurm_yaml, campaign_fields(rec), output, header)
+
+
+def sweep_walltime(trials: int, minutes: float) -> str:
+    """Return a SLURM walltime that covers ``trials`` sequential ``minutes`` trials."""
+    total = math.ceil(trials * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
+    return f"{total // 60:02d}:{total % 60:02d}:00"
 
 
 def production_ns(sim_dir: Path) -> float | None:
@@ -226,7 +245,6 @@ def prepare_sweep(
             f"Run: mdfactory simulate {sim_dir} --stages EM NVT NPT"
         )
 
-    total = math.ceil(len(cpu_counts) * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
     return config.model_copy(
         update={
             "nodes": 1,
@@ -236,7 +254,7 @@ def prepare_sweep(
             "max_blocks": 1,
             "retries": 0,
             "cpu_affinity": "none",
-            "walltime": f"{total // 60:02d}:{total % 60:02d}:00",
+            "walltime": sweep_walltime(len(cpu_counts), minutes),
             "gmx_binary": production.gmx_binary,
             "stage_overrides": {},
         }
@@ -285,18 +303,43 @@ def _result_or_failure(future: "AppFuture", cpus: int, trial_dir: Path) -> Trial
     return trial
 
 
+def build_tpr(sim_dir: Path, tpr_path: Path, log_path: Path) -> None:
+    """Run grompp for the production stage inside an active Parsl session.
+
+    ``tpr_path`` must be inside ``sim_dir``; it is passed to grompp relative to it.
+    """
+    from mdfactory.orchestration.apps import get_grompp_app
+    from mdfactory.orchestration.stages import STAGE_BY_NAME, stage_index_file
+    from mdfactory.setup.protein import min_gmx_version_for_topology
+
+    spec = STAGE_BY_NAME["Production"]
+    grompp = get_grompp_app()(
+        mdp_file=spec.mdp_file,
+        gro_file=spec.gro_in,
+        top_file="topology.top",
+        tpr_file=str(tpr_path.relative_to(sim_dir)),
+        work_dir=str(sim_dir),
+        cpt_file=spec.prereq_cpt,
+        maxwarn=spec.maxwarn,
+        min_gmx_version=min_gmx_version_for_topology(sim_dir / "topology.top"),
+        index_file=stage_index_file(sim_dir),
+        stdout=str(log_path),
+        stderr=str(log_path),
+    )
+    try:
+        grompp.result()
+    except Exception as exc:
+        raise BenchmarkError(f"grompp failed; see {log_path}") from exc
+
+
 def run_sweep(
     sim_dir: Path, allocation: "SlurmExecutorConfig", cpu_counts: list[int], minutes: float
 ) -> list[Trial]:
     """Build one production TPR and run every trial on the allocation's node."""
     from parsl import python_app
 
-    from mdfactory.orchestration.apps import get_grompp_app
     from mdfactory.orchestration.session import parsl_session
-    from mdfactory.orchestration.stages import STAGE_BY_NAME, stage_index_file
-    from mdfactory.setup.protein import min_gmx_version_for_topology
 
-    spec = STAGE_BY_NAME["Production"]
     root = sim_dir / TRIAL_ROOT
     shutil.rmtree(root, ignore_errors=True)
     trial_dirs = {n: root / f"cpus{n}" for n in cpu_counts}
@@ -305,24 +348,7 @@ def run_sweep(
         (trial_dir / TRIAL_TPR).symlink_to(f"../{TRIAL_TPR}")
 
     with parsl_session(allocation):
-        grompp = get_grompp_app()(
-            mdp_file=spec.mdp_file,
-            gro_file=spec.gro_in,
-            top_file="topology.top",
-            tpr_file=f"{TRIAL_ROOT}/{TRIAL_TPR}",
-            work_dir=str(sim_dir),
-            cpt_file=spec.prereq_cpt,
-            maxwarn=spec.maxwarn,
-            min_gmx_version=min_gmx_version_for_topology(sim_dir / "topology.top"),
-            index_file=stage_index_file(sim_dir),
-            stdout=str(root / "grompp.out"),
-            stderr=str(root / "grompp.out"),
-        )
-        try:
-            grompp.result()
-        except Exception as exc:
-            raise BenchmarkError(f"grompp failed; see {root / 'grompp.out'}") from exc
-
+        build_tpr(sim_dir, root / TRIAL_TPR, root / "grompp.out")
         run_trial = python_app(_trial)
         futures = {
             n: run_trial(str(d), n, trial_script(d, n, allocation.gmx_binary, minutes))

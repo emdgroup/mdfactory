@@ -12,6 +12,10 @@ slurm_config
     ``SlurmConfig`` is the submitit backend configuration.
 benchmark
     Single-node CPU scalability benchmark that writes a campaign SLURM config.
+gpu_benchmark
+    Single-node GPU sharing benchmark that writes a campaign SLURM config.
+mps
+    CUDA MPS daemon commands for sharing one GPU between simulations.
 """
 
 from mdfactory.performance import cluster
