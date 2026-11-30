@@ -126,9 +126,9 @@ def format_report(trials: list[Trial], rec: Recommendation, production_ns: float
         f"{rec.sims_per_node} simulation(s) per {rec.node_cpus}-CPU node"
     )
     if production_ns:
-        hours = production_ns / rec.ns_per_day * 24
+        days = production_ns / rec.ns_per_day
         lines.append(
-            f"  Production ({production_ns:g} ns) takes ~{hours:.1f} h per simulation "
+            f"  Production ({production_ns:g} ns) takes ~{days * 24:.1f} h per simulation "
             f"at {rec.ns_per_day:.2f} ns/day"
         )
     if rec.sims_per_node > 1:
