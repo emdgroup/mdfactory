@@ -649,3 +649,10 @@ def test_executor_config_gmx_binary_yaml_roundtrip(tmp_path):
 
     loaded = ExecutorConfig.from_yaml(cfg_path)
     assert loaded.gmx_binary == "gmx_mpi"
+
+
+@pytest.mark.parametrize("affinity", ["none", "block"])
+def test_cpu_affinity_reaches_the_parsl_executor(affinity):
+    pytest.importorskip("parsl")
+    config = SlurmExecutorConfig(account="a", partition="p", cpu_affinity=affinity)
+    assert config.to_parsl_config().executors[0].cpu_affinity == affinity

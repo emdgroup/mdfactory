@@ -116,30 +116,28 @@ mdfactory simulate output_dir/ --clean --dry-run
 
 ### `mdfactory benchmark`
 
-Find the highest CPU count justified for a system by the 75% parallel-efficiency rule of thumb. GPU scaling is not covered.
+Find how many CPUs each simulation of a campaign should get, and write a SLURM config that runs the campaign that way. Single node, CPU only.
 
 ```bash
-mdfactory benchmark <source> --slurm <config.yaml> [options]
+mdfactory benchmark <equilibrated_sim_dir> --slurm <cpu.yaml> [options]
 ```
 
-Short, CPU-only production trials run at increasing thread counts inside one exclusive allocation. Each point's parallel efficiency is its speedup over the smallest swept count divided by the core ratio; the reported answer is the highest count still at or above `--efficiency`.
+The system must have finished NPT (`mdfactory simulate <dir> --stages EM NVT NPT`). The benchmark builds the production TPR once and runs the production `mdrun` at each CPU count on one exclusive node, each trial pinned to contiguous cores and timed over the second half of a fixed wall time. Parallel efficiency is the speedup over the smallest count divided by the core ratio; the recommendation is the highest count at or above `--efficiency`.
 
 Options:
 
-- `--slurm` — SLURM config YAML or `'tui'` for interactive setup (required)
-- `--cpus` — core counts to sweep (default: `1 2 4 8 16 32 64`)
-- `--duration-ps` — length of each trial in ps (default: 100)
-- `--efficiency` — minimum parallel efficiency to count as justified (default: 0.75)
-- `--dry-run` — list the sweep plan without submitting anything
+- `--slurm` — CPU SLURM config to benchmark with; it is read, never modified (required)
+- `--cpus` — CPUs per simulation to sweep (default: `1 2 4 8 16 32 64`)
+- `--efficiency` — minimum parallel efficiency (default: `0.75`)
+- `--minutes` — wall time per trial (default: `5`)
+- `--output` — campaign config to write (default: `<slurm>.benchmark.yaml`)
+- `--dry-run` — print the allocation and the trial command without submitting
 
-Results are written to `.benchmark/` trial directories and `benchmark_result.json` next to the system.
+The command prints ns/day, efficiency and node throughput per count, the recommendation, and the estimated production time. The written config is your `--slurm` file with `cpus_per_node`, `max_workers_per_node` and `cpu_affinity: block` set so that each node runs as many simulations of the recommended size as fit, each on its own contiguous cores (plus `exclusive: true` when several share a node). Per-stage `cpus_per_node` overrides are removed. Trial outputs stay in `<sim_dir>/.benchmark/`.
 
 ```bash
-# Default sweep at 75% efficiency
 mdfactory benchmark output_dir/abc123 --slurm cpu.yaml
-
-# Demand 80% efficiency from longer trials
-mdfactory benchmark output_dir/abc123 --slurm cpu.yaml --cpus 1 2 4 8 16 --duration-ps 200 --efficiency 0.8
+mdfactory simulate output_dir/ --slurm cpu.benchmark.yaml --stages Production
 ```
 
 ## Configuration commands

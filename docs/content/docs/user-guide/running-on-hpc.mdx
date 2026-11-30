@@ -157,6 +157,7 @@ stage_overrides:
 | `exclusive` | Whole-node allocation (`--exclusive`); `false` allocates only requested resources | `false` |
 | `max_workers_per_node` | Parallel tasks per node | `1` |
 | `max_blocks` | Max concurrent SLURM allocations | `1` |
+| `cpu_affinity` | `"block"` pins each worker to its own contiguous cores (set by `mdfactory benchmark`) | `"none"` |
 | `available_accelerators` | GPU count or device IDs for `CUDA_VISIBLE_DEVICES` | `0` |
 | `retries` | Infrastructure retry count (OOM, timeout, preemption) | `3` |
 | `max_rescue` | Rescue tiers for physics failures (same as `--max-rescue`) | `3` |

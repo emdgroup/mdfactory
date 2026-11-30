@@ -43,7 +43,6 @@ from .workflows import run_build_from_dict
 
 if TYPE_CHECKING:
     from .orchestration import ExecutorConfig
-    from .performance.benchmark import BenchmarkResult
 
 app = App(name="MDFactory", version=__version__)
 
@@ -803,109 +802,65 @@ def apply_settings(
 
 @app.command(name="benchmark", group="Simulation")
 def benchmark(
-    source: Annotated[
-        Path,
-        Parameter(help="Prepared simulation directory or summary YAML to benchmark."),
-    ],
-    slurm: Annotated[
-        str,
-        Parameter(help="SLURM executor config YAML or 'tui' for interactive setup."),
-    ],
+    source: Annotated[Path, Parameter(help="Equilibrated simulation directory (NPT done)")],
+    slurm: Annotated[Path, Parameter(help="CPU SLURM config YAML to benchmark and extend")],
     cpus: Annotated[
         list[int] | None,
         Parameter(
-            help="CPU counts to sweep (default: 1 2 4 8 16 32 64).",
-            consume_multiple=True,
+            help="CPUs per simulation to sweep (default: 1 2 4 ... 64)", consume_multiple=True
         ),
     ] = None,
-    duration_ps: Annotated[
-        float,
-        Parameter(help="Duration of each benchmark trial in ps (default: 100)."),
-    ] = 100.0,
-    efficiency: Annotated[
-        float,
-        Parameter(
-            help="Minimum parallel efficiency a CPU count must reach (default: 0.75).",
-        ),
-    ] = 0.75,
-    dry_run: Annotated[
-        bool,
-        Parameter(help="Print the sweep plan without submitting any work."),
-    ] = False,
+    efficiency: Annotated[float, Parameter(help="Minimum parallel efficiency")] = 0.75,
+    minutes: Annotated[float, Parameter(help="Wall time per trial in minutes")] = 5.0,
+    output: Annotated[
+        Path | None, Parameter(help="Campaign config to write (default: <slurm>.benchmark.yaml)")
+    ] = None,
+    dry_run: Annotated[bool, Parameter(help="Show the plan without submitting")] = False,
 ):
-    """Find the highest CPU count justified by the 75% efficiency rule of thumb.
+    """Find the CPUs per simulation for a campaign and write a ready-to-use SLURM config.
 
-    Runs short, CPU-only GROMACS production trials at increasing thread counts
-    inside one exclusive allocation, reports each point's parallel efficiency
-    relative to the smallest swept count, and names the highest count that
-    still reaches ``--efficiency``.  GPU scaling is out of scope.
-
-    A SLURM executor is required: every trial is submitted to the cluster, so
-    no heavy work runs on the submitting node.
+    Runs the production mdrun of one equilibrated system at each CPU count on one
+    exclusive node, prints throughput and parallel efficiency, recommends the
+    highest count at or above ``--efficiency``, and writes a copy of ``--slurm``
+    that packs simulations of that size onto each node. ``--slurm`` is never
+    modified.
 
     Examples
     --------
-    Sweep the default core counts::
+    ::
 
-        mdfactory benchmark output_dir/abc123 --slurm slurm_cpu.yaml
-
-    Demand 80% efficiency from 200 ps trials::
-
-        mdfactory benchmark output_dir/abc123 --slurm slurm_cpu.yaml \
-            --cpus 1 2 4 8 16 --duration-ps 200 --efficiency 0.8
-
-    Dry-run preview (no submission)::
-
-        mdfactory benchmark output_dir/abc123 --slurm slurm_cpu.yaml --dry-run
+        mdfactory benchmark output_dir/abc123 --slurm cpu.yaml
+        mdfactory simulate output_dir/ --slurm cpu.benchmark.yaml --stages Production
 
     """
-    source = source.resolve()
+    from .orchestration import ExecutorConfig
+    from .performance import benchmark as bench
+
+    sim_dir = source.resolve()
+    counts = sorted(set(cpus or bench.DEFAULT_CPU_COUNTS))
+    output = output or slurm.with_suffix(".benchmark.yaml")
     try:
-        sim_paths = _resolve_sim_paths_for_simulate(source)
-    except ValueError as exc:
+        allocation = bench.prepare_sweep(sim_dir, ExecutorConfig.from_yaml(slurm), counts, minutes)
+        logger.info(
+            f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
+            f"(walltime {allocation.walltime})"
+        )
+        if dry_run:
+            logger.info(
+                bench.trial_script(
+                    sim_dir / bench.TRIAL_ROOT, max(counts), allocation.gmx_binary, minutes
+                )
+            )
+            return
+        trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
+        rec = bench.recommend(trials, efficiency)
+        print(bench.format_report(trials, rec, bench.production_ns(sim_dir)))
+        bench.freeze_config(slurm, rec, output, sim_dir)
+    except bench.BenchmarkError as exc:
         logger.error(str(exc))
         sys.exit(1)
-
-    executor_config = _load_executor_config(_resolve_slurm_flag(slurm, stages=()))
-
-    from mdfactory.performance.benchmark import (
-        DEFAULT_CPU_COUNTS,
-        BenchmarkConfig,
-        run_benchmark_sweep,
-    )
-
-    benchmark_config = BenchmarkConfig(
-        cpu_counts=list(cpus or DEFAULT_CPU_COUNTS),
-        duration_ps=duration_ps,
-        efficiency_threshold=efficiency,
-    )
-
-    for sim_path in sim_paths:
-        logger.info(f"Benchmarking {sim_path}")
-        result = run_benchmark_sweep(sim_path, executor_config, benchmark_config, dry_run=dry_run)
-        _report_benchmark_result(result)
-
-
-def _report_benchmark_result(result: "BenchmarkResult") -> None:
-    """Log each trial's parallel efficiency and the highest justified CPU count."""
-    for trial in result.trials:
-        ns_per_day = f"{trial.ns_per_day:.3f}" if trial.ns_per_day is not None else "N/A"
-        efficiency = result.efficiency(trial)
-        line = f"  cpus={trial.cpu_count}: {ns_per_day} ns/day"
-        if efficiency is not None:
-            line += f", {efficiency:.0%} efficiency"
-        logger.info(line + (f" ({trial.error})" if trial.error else ""))
-
-    best = result.max_justified
-    if best is None:
-        logger.warning(f"No CPU count reached the efficiency threshold for {result.system_path}")
-        return
-
-    logger.info(
-        f"Highest justified CPU count: {best.cpu_count} "
-        f"({result.efficiency(best):.0%} efficiency, "
-        f"threshold {result.efficiency_threshold:.0%})"
-    )
+    print(f"Campaign config written to {output}")
+    print(f"  mdfactory simulate <output_dir> --slurm {output} --stages Production")
 
 
 @app.command(name="clean")

@@ -101,6 +101,15 @@ class ExecutorConfig(BaseModel):
             "the generated bash script."
         ),
     )
+    cpu_affinity: Literal["none", "block"] = Field(
+        default="none",
+        description=(
+            "Parsl worker CPU affinity. ``'block'`` pins each worker to its own "
+            "contiguous slice of the allocated cores, so simulations packed on "
+            "one node do not share or scatter cores. ``mdfactory benchmark`` "
+            "writes ``'block'`` into the configs it produces."
+        ),
+    )
     max_rescue: int = Field(
         default=3,
         ge=0,
@@ -148,6 +157,7 @@ class ExecutorConfig(BaseModel):
             provider=provider,
             max_workers_per_node=self.max_workers_per_node,
             available_accelerators=self.available_accelerators,
+            cpu_affinity=self.cpu_affinity,
             working_dir=str(self.working_directory) if self.working_directory else None,
         )
         return parsl.Config(
@@ -436,6 +446,7 @@ class SlurmExecutorConfig(ExecutorConfig, BaseSlurmConfig):
             provider=provider,
             max_workers_per_node=self.max_workers_per_node,
             available_accelerators=self.available_accelerators,
+            cpu_affinity=self.cpu_affinity,
             working_dir=str(self.working_directory) if self.working_directory else None,
         )
         return parsl.Config(

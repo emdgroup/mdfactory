@@ -1,483 +1,331 @@
-# ABOUTME: CPU scalability benchmark sweep for the 75% parallel-efficiency rule
-# ABOUTME: Runs short GROMACS trials per core count and picks the highest justified count
-"""CPU scalability benchmark.
+# ABOUTME: Single-node CPU scalability benchmark for GROMACS production runs
+# ABOUTME: Sweeps cores per simulation, recommends an allocation, writes a campaign config
+"""Single-node CPU scalability benchmark.
 
-Finds the highest core count still justified by the 75% parallel-efficiency
-rule of thumb.  Short production trials run inside **one** exclusive
-allocation, varying only the mdrun thread count, so job placement and queueing
-do not enter the scaling curve.  A point is justified while its parallel
-efficiency — speedup divided by core count, both relative to the smallest
-swept count — stays at or above ``efficiency_threshold``.
+Runs the production mdrun of one equilibrated system at increasing core counts
+on one exclusive node, picks the highest count whose parallel efficiency stays
+at or above a threshold, and writes a campaign-ready SLURM config that packs
+that many cores per simulation onto each node.
 
-GPU scaling is out of scope: every trial is CPU-only.
+Every trial is the campaign's own mdrun command, time-boxed with ``-maxh`` and
+timed over its second half (``-resethway``), pinned to the node's first N cores
+the same way Parsl's ``cpu_affinity: block`` pins packed campaign workers.
 """
 
 from __future__ import annotations
 
-import fcntl
+import math
 import os
 import re
-import socket
-import time
-import uuid
-from contextlib import contextmanager
+import shutil
+import subprocess
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import yaml
 from loguru import logger
-from pydantic import BaseModel, field_validator
-
-from mdfactory.orchestration.apps import MDRUN_PERF_MARKER
 
 if TYPE_CHECKING:
-    from mdfactory.orchestration.config import ExecutorConfig
-    from mdfactory.orchestration.stages import StageSpec
+    from parsl import AppFuture
 
-#: Core counts swept by default: a 1-core reference plus doublings.
+    from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
+
+#: Cores per simulation swept by default: a 1-core baseline plus doublings.
 DEFAULT_CPU_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 
-#: Efficiency floor of the rule of thumb: 75% of linear speedup.
+#: Strong-scaling rule of thumb: stop adding cores below 75% parallel efficiency.
 DEFAULT_EFFICIENCY = 0.75
 
-#: Trial directory (relative to the system dir) and its sweep lock.
+#: Wall time per trial; long enough to amortize mdrun start-up and load balancing.
+DEFAULT_MINUTES = 5.0
+
+#: Per-trial start-up/teardown and one-off worker start + grompp, in minutes.
+#: Estimates, padded so the sweep allocation is not killed before the last trial.
+TRIAL_OVERHEAD_MINUTES = 2
+SETUP_MINUTES = 10
+
 TRIAL_ROOT = ".benchmark"
-RESULT_FILE = "benchmark_result.json"
-BENCHMARK_MDP = "benchmark.mdp"
+TRIAL_TPR = "bench.tpr"
 
-#: Regex for the marker ``MDFACTORY_NS_PER_DAY=<value>`` written by mdrun.
-_PERF_MARKER_RE = re.compile(re.escape(MDRUN_PERF_MARKER) + r"([\d.]+)")
+_PERFORMANCE_RE = re.compile(r"^\s*Performance:\s+([\d.]+)", re.MULTILINE)
 
 
-def read_performance_file(perf_path: Path) -> float | None:
-    """Read ns/day from the sidecar the mdrun script writes on the compute node.
+class BenchmarkError(Exception):
+    """A benchmark input or outcome that the user must fix."""
 
-    The script greps the ``Performance:`` line out of its own log and writes
-    ``MDFACTORY_NS_PER_DAY=<value>`` to a caller-named file.  A driver-side log
-    read can be served from a stale pre-backup inode and report a *previous*
-    trial's value; a path the driver has never opened cannot.
 
-    Parameters
-    ----------
-    perf_path : Path
-        Sidecar file written by the mdrun script.
+@dataclass(frozen=True)
+class Trial:
+    """One time-boxed mdrun at a fixed core count; ``ns_per_day`` is None when it failed."""
 
-    Returns
-    -------
-    float or None
-        Throughput in ns/day, or ``None`` when the file or value is missing.
+    cpus: int
+    ns_per_day: float | None
+    node_cpus: int = 0
 
-    """
-    try:
-        text = perf_path.read_text()
-    except FileNotFoundError:
-        return None
-    values = _PERF_MARKER_RE.findall(text)
+
+@dataclass(frozen=True)
+class Recommendation:
+    """Cores per simulation justified by the sweep, and how many fit on one node."""
+
+    cpus: int
+    ns_per_day: float
+    efficiency: float
+    sims_per_node: int
+    node_cpus: int
+
+
+def parse_ns_per_day(log_text: str) -> float | None:
+    """Return the ns/day of the last ``Performance:`` line of an mdrun log."""
+    values = _PERFORMANCE_RE.findall(log_text)
     return float(values[-1]) if values else None
 
 
-class TrialResult(BaseModel, frozen=True):
-    """One short mdrun at a fixed core count."""
+def efficiencies(trials: list[Trial]) -> dict[int, float]:
+    """Return the parallel efficiency of each successful trial.
 
-    cpu_count: int
-    ns_per_day: float | None
-    wall_seconds: float | None
-    error: str | None = None
-
-
-class BenchmarkConfig(BaseModel, frozen=True):
-    """Sweep parameters for a CPU scalability benchmark.
-
-    Parameters
-    ----------
-    cpu_counts : list[int]
-        Thread counts to sweep.  The smallest successful one is the efficiency
-        baseline, so keep ``1`` in the list for the standard rule of thumb.
-    duration_ps : float
-        Duration of each trial in picoseconds.
-    efficiency_threshold : float
-        Fraction of linear speedup (0, 1] a core count must reach to count as
-        justified.  Defaults to the 75% rule of thumb.
-    mdp_overrides : dict[str, str]
-        Extra MDP overrides applied on top of the short-trial MDP.
-
+    Efficiency is speedup over the smallest successful core count divided by the
+    core ratio, so that baseline is always 1.0.
     """
-
-    cpu_counts: list[int] = list(DEFAULT_CPU_COUNTS)
-    duration_ps: float = 100.0
-    efficiency_threshold: float = DEFAULT_EFFICIENCY
-    mdp_overrides: dict[str, str] = {}
-
-    @field_validator("cpu_counts")
-    @classmethod
-    def _positive_counts(cls, v: list[int]) -> list[int]:
-        if not v:
-            raise ValueError("cpu_counts must not be empty")
-        if any(c < 1 for c in v):
-            # 0 would fall back to node-wide auto-detection under a false label.
-            raise ValueError("cpu_counts values must be >= 1")
-        return v
-
-    @field_validator("duration_ps")
-    @classmethod
-    def _positive_duration(cls, v: float) -> float:
-        if v <= 0:
-            raise ValueError("duration_ps must be positive")
-        return v
-
-    @field_validator("efficiency_threshold")
-    @classmethod
-    def _threshold_in_range(cls, v: float) -> float:
-        if not 0 < v <= 1:
-            raise ValueError("efficiency_threshold must be in (0, 1]")
-        return v
+    ok = [t for t in trials if t.ns_per_day]
+    if not ok:
+        return {}
+    base = min(ok, key=lambda t: t.cpus)
+    return {t.cpus: t.ns_per_day / base.ns_per_day * base.cpus / t.cpus for t in ok}
 
 
-class BenchmarkResult(BaseModel, frozen=True):
-    """Sweep results and the highest core count they justify."""
-
-    system_path: str
-    trials: list[TrialResult]
-    efficiency_threshold: float = DEFAULT_EFFICIENCY
-
-    def efficiency(self, trial: TrialResult) -> float | None:
-        """Parallel efficiency of ``trial`` relative to the smallest swept count.
-
-        ``1.0`` is perfect linear scaling; ``0.75`` means the trial reaches 75%
-        of the throughput a perfectly scaling machine would deliver per core.
-
-        """
-        base = self.baseline
-        if base is None or not base.ns_per_day or trial.ns_per_day is None:
-            return None
-        speedup = trial.ns_per_day / base.ns_per_day
-        return speedup * base.cpu_count / trial.cpu_count
-
-    @property
-    def baseline(self) -> TrialResult | None:
-        """Smallest successful trial — the reference for parallel efficiency."""
-        successful = [t for t in self.trials if t.ns_per_day is not None]
-        return min(successful, key=lambda t: t.cpu_count, default=None)
-
-    @property
-    def max_justified(self) -> TrialResult | None:
-        """Highest core count whose efficiency still meets the threshold."""
-        justified = [
-            t
-            for t in self.trials
-            if (eff := self.efficiency(t)) is not None and eff >= self.efficiency_threshold
-        ]
-        return max(justified, key=lambda t: t.cpu_count, default=None)
-
-    def save(self, path: Path) -> None:
-        """Write the result as a JSON sidecar."""
-        path.write_text(self.model_dump_json(indent=2) + "\n")
-
-    @classmethod
-    def load(cls, path: Path) -> "BenchmarkResult":
-        """Load a result from a JSON sidecar."""
-        return cls.model_validate_json(path.read_text())
+def recommend(trials: list[Trial], threshold: float) -> Recommendation:
+    """Pick the highest core count whose efficiency is at least ``threshold``."""
+    if not 0 < threshold <= 1:
+        raise BenchmarkError("Efficiency must be in (0, 1].")
+    eff = efficiencies(trials)
+    if not eff:
+        raise BenchmarkError("No trial produced a performance figure; see the mdrun.out files.")
+    cpus = max(n for n, e in eff.items() if e >= threshold)
+    trial = next(t for t in trials if t.cpus == cpus)
+    node_cpus = max(t.node_cpus for t in trials)
+    return Recommendation(cpus, trial.ns_per_day, eff[cpus], node_cpus // cpus, node_cpus)
 
 
-def _generate_benchmark_mdp(
-    source_mdp: Path,
-    output_mdp: Path,
-    duration_ps: float,
-    dt: float | None = None,
-    extra_overrides: dict[str, str] | None = None,
-) -> None:
-    """Write a short-trial MDP derived from the production MDP.
+def campaign_fields(rec: Recommendation) -> dict[str, object]:
+    """Return the SLURM config fields that run the campaign as benchmarked.
 
-    Overrides ``nsteps`` for ``duration_ps`` and stretches output intervals to
-    the trial length so I/O does not distort the throughput measurement.
-
-    Parameters
-    ----------
-    source_mdp : Path
-        Production MDP to derive from.
-    output_mdp : Path
-        Benchmark MDP to write.
-    duration_ps : float
-        Target trial duration in picoseconds.
-    dt : float, optional
-        Timestep override in ps.  Reads ``dt`` from the source MDP when None.
-    extra_overrides : dict, optional
-        Additional key-value overrides applied last.
-
+    Several simulations per node become one exclusive node with one pinned
+    worker per simulation; a single simulation per node requests only its cores.
     """
-    from mdfactory.orchestration.mdp import (
-        get_mdp_value,
-        modify_mdp_value,
-        parse_mdp,
-        write_mdp,
-    )
-
-    parsed = parse_mdp(source_mdp)
-
-    if dt is None:
-        dt_str = get_mdp_value(parsed, "dt")
-        dt = float(dt_str) if dt_str else 0.002  # GROMACS default
-
-    nsteps = int(duration_ps / dt)
-    parsed = modify_mdp_value(parsed, "nsteps", str(nsteps))
-
-    # Skip keys already "0": those outputs are intentionally disabled.
-    io_interval = str(max(nsteps, 1000))
-    for key in ("nstxout", "nstvout", "nstfout", "nstxout_compressed", "nstenergy", "nstlog"):
-        current = get_mdp_value(parsed, key)
-        if current is not None and current != "0":
-            parsed = modify_mdp_value(parsed, key, io_interval)
-
-    for key, value in (extra_overrides or {}).items():
-        norm_key = key.lower().replace("-", "_")
-        if get_mdp_value(parsed, norm_key) is None:
-            # modify_mdp_value only replaces existing lines, so append instead
-            # of silently dropping an override naming an absent key.
-            parsed.append((f"{key} = {value}", norm_key, value))
-        else:
-            parsed = modify_mdp_value(parsed, norm_key, value)
-
-    write_mdp(parsed, output_mdp)
-    logger.debug(f"Benchmark MDP: {output_mdp} (nsteps={nsteps}, dt={dt})")
-
-
-@contextmanager
-def _sweep_lock(system_path: Path):
-    """Serialize sweeps for one system via an exclusive file lock.
-
-    Two concurrent sweeps would share the ``.benchmark/cpus*`` directories and
-    the shared benchmark MDP.  The lock is released automatically if the
-    holder dies.
-
-    Raises
-    ------
-    RuntimeError
-        If another sweep currently holds the lock.
-
-    """
-    lock_dir = system_path / TRIAL_ROOT
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / ".lock"
-    handle = open(lock_path, "w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        handle.close()
-        raise RuntimeError(
-            f"Another benchmark sweep is already running for {system_path} "
-            f"(lock held on {lock_path}). Wait for it to finish."
-        ) from exc
-    try:
-        handle.write(f"pid={os.getpid()} host={socket.gethostname()}\n")
-        handle.flush()
-        yield
-    finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
-
-
-def _stage_trial_dir(system_path: Path, trial_dir: Path, mdp_file: str) -> None:
-    """Link every system input into ``trial_dir``, with the short MDP as ``mdp_file``.
-
-    GROMACS resolves ``#include`` relative to the topology file, so companion
-    ``.itp`` files and force-field directories must be reachable from the trial
-    directory too — not just ``topology.top``.  Stale symlinks from a previous
-    sweep are replaced.
-
-    """
-    trial_dir.mkdir(parents=True, exist_ok=True)
-    for src in system_path.iterdir():
-        if src.name == TRIAL_ROOT:
-            continue
-        dst = trial_dir / src.name
-        if dst.is_symlink():
-            dst.unlink()
-        if not dst.exists():
-            dst.symlink_to(src.resolve(), target_is_directory=src.is_dir())
-
-    bench_link = trial_dir / BENCHMARK_MDP
-    md_link = trial_dir / mdp_file
-    if bench_link.exists() or bench_link.is_symlink():
-        if md_link.is_symlink():
-            md_link.unlink()
-        if not md_link.exists():
-            bench_link.rename(md_link)
-
-
-def _run_trial(
-    system_path: Path,
-    cpu_count: int,
-    spec: "StageSpec",
-    structure: Path,
-    grompp_app,
-    mdrun_app,
-    gmx_binary: str,
-) -> TrialResult:
-    """Run one short CPU-only mdrun at ``cpu_count`` threads and record ns/day."""
-    trial_dir = system_path / TRIAL_ROOT / f"cpus{cpu_count}"
-    # Unique per trial: a path the driver has never opened cannot be served
-    # from a stale filesystem cache entry.
-    perf_name = f"bench.{uuid.uuid4().hex}.perf"
-    start = time.monotonic()
-    ns_per_day: float | None = None
-    error: str | None = None
-
-    try:
-        _stage_trial_dir(system_path, trial_dir, spec.mdp_file)
-        grompp_future = grompp_app(
-            work_dir=str(trial_dir),
-            mdp_file=spec.mdp_file,
-            gro_file=structure.name,
-            top_file="topology.top",
-            tpr_file="bench.tpr",
-            maxwarn=spec.maxwarn,
-            inputs=[],
-        )
-        grompp_future.result()
-        mdrun_app(
-            work_dir=str(trial_dir),
-            deffnm="bench",
-            ntasks=cpu_count,
-            disable_gpu=True,
-            gmx_binary=gmx_binary,
-            performance_file=perf_name,
-            inputs=[grompp_future],
-        ).result()
-        ns_per_day = read_performance_file(trial_dir / perf_name)
-        if ns_per_day is None:
-            error = f"no performance data in {perf_name}"
-    except Exception as exc:
-        logger.opt(exception=True).warning(f"  Trial cpus={cpu_count} failed: {exc}")
-        error = str(exc)
-
-    wall_seconds = time.monotonic() - start
-    logger.info(
-        f"  cpus={cpu_count}: {ns_per_day if ns_per_day else 'N/A'} ns/day, "
-        f"{wall_seconds:.1f}s wall" + (f" ({error})" if error else "")
-    )
-    return TrialResult(
-        cpu_count=cpu_count,
-        ns_per_day=ns_per_day,
-        wall_seconds=wall_seconds,
-        error=error,
-    )
-
-
-def run_benchmark_sweep(
-    system_path: Path,
-    base_config: "ExecutorConfig",
-    benchmark_config: BenchmarkConfig | None = None,
-    *,
-    dry_run: bool = False,
-) -> BenchmarkResult:
-    """Sweep core counts for one system and report the highest justified count.
-
-    Opens **one** allocation sized to the largest swept core count and forces it
-    exclusive, so neighbours cannot skew the measurement, and to a single Parsl
-    block and worker, so trials run sequentially on the same node.  Each trial
-    is a short CPU-only mdrun whose only variable is the thread count.
-
-    Parameters
-    ----------
-    system_path : Path
-        Prepared simulation directory (topology, structure, and MDP files).
-    base_config : ExecutorConfig
-        Base executor config.  Only ``cpus_per_node``, ``max_workers_per_node``,
-        ``max_blocks``, and (for SLURM) ``exclusive`` are overridden, on a copy.
-    benchmark_config : BenchmarkConfig, optional
-        Sweep parameters.  Defaults to :class:`BenchmarkConfig`.
-    dry_run : bool
-        Log the plan without submitting anything.
-
-    Returns
-    -------
-    BenchmarkResult
-        All trial results; ``max_justified`` holds the answer.
-
-    Raises
-    ------
-    ValueError
-        If the allocation would span more than one node.
-    FileNotFoundError
-        If the production MDP or the structure file is missing.
-
-    """
-    config = benchmark_config or BenchmarkConfig()
-    system_path = Path(system_path)
-    counts = sorted(config.cpu_counts)
-
-    if dry_run:
-        logger.info(f"[dry-run] CPU sweep for {system_path.name}: {counts}")
-        return BenchmarkResult(
-            system_path=str(system_path),
-            trials=[TrialResult(cpu_count=c, ns_per_day=None, wall_seconds=None) for c in counts],
-            efficiency_threshold=config.efficiency_threshold,
-        )
-
-    allocation_update = {
-        "cpus_per_node": max(counts),
-        # Trials are sequential: one worker runs one mdrun at a time, and one
-        # Parsl block guarantees the whole sweep stays on a single allocation.
-        "max_workers_per_node": 1,
-        "max_blocks": 1,
+    fields: dict[str, object] = {
+        "cpus_per_node": rec.cpus * rec.sims_per_node,
+        "max_workers_per_node": rec.sims_per_node,
+        "cpu_affinity": "block",
     }
-    if "exclusive" in type(base_config).model_fields:
-        # A shared node lets neighbours steal cores, which swung one 8-core
-        # point ~37% between identical runs.
-        allocation_update["exclusive"] = True
-    allocation_config = base_config.model_copy(update=allocation_update)
-    if getattr(allocation_config, "nodes", 1) > 1:
-        raise ValueError(
-            "A benchmark trial is one mdrun on one node; use a single-node "
-            f"allocation (got nodes={allocation_config.nodes})."
-        )
+    if rec.sims_per_node > 1:
+        fields["exclusive"] = True
+    return fields
 
-    from mdfactory.orchestration.apps import get_grompp_app, get_mdrun_app
-    from mdfactory.orchestration.session import parsl_session
+
+def format_report(trials: list[Trial], rec: Recommendation, production_ns: float | None) -> str:
+    """Render the sweep table and the recommended allocation."""
+    eff = efficiencies(trials)
+    lines = [f"{'CPUs':>5} {'ns/day':>9} {'efficiency':>11} {'sims/node':>10} {'node ns/day':>12}"]
+    for t in trials:
+        if t.ns_per_day is None:
+            lines.append(f"{t.cpus:>5} {'failed':>9}")
+            continue
+        sims = rec.node_cpus // t.cpus
+        lines.append(
+            f"{t.cpus:>5} {t.ns_per_day:>9.2f} {eff[t.cpus]:>11.0%} {sims:>10} "
+            f"{sims * t.ns_per_day:>12.1f}"
+        )
+    lines.append(
+        f"Recommended: {rec.cpus} CPUs per simulation ({rec.efficiency:.0%} efficiency), "
+        f"{rec.sims_per_node} simulation(s) per {rec.node_cpus}-CPU node"
+    )
+    if production_ns:
+        days = production_ns / rec.ns_per_day
+        lines.append(
+            f"  Production ({production_ns:g} ns) takes ~{days * 24:.1f} h per simulation "
+            f"at {rec.ns_per_day:.2f} ns/day"
+        )
+    if rec.sims_per_node > 1:
+        lines.append(
+            f"  Packed node: ~{rec.sims_per_node * rec.ns_per_day:.0f} ns/day aggregate; "
+            "a full node usually clocks lower than this single-run estimate"
+        )
+    return "\n".join(lines)
+
+
+def freeze_config(slurm_yaml: Path, rec: Recommendation, output: Path, sim_dir: Path) -> Path:
+    """Write ``slurm_yaml`` with the recommended allocation to ``output``.
+
+    The user's file is never modified. Per-stage ``cpus_per_node`` overrides are
+    dropped because they would replace the benchmarked core count.
+    """
+    if output.resolve() == slurm_yaml.resolve():
+        raise BenchmarkError(f"Refusing to overwrite the input config {slurm_yaml}.")
+    data = yaml.safe_load(slurm_yaml.read_text()) or {}
+    data.update(campaign_fields(rec))
+    overrides = {
+        stage: {k: v for k, v in fields.items() if k != "cpus_per_node"}
+        for stage, fields in data.pop("stage_overrides", {}).items()
+    }
+    if any(overrides.values()):
+        data["stage_overrides"] = {stage: f for stage, f in overrides.items() if f}
+
+    from mdfactory.orchestration.config import SlurmExecutorConfig
+
+    SlurmExecutorConfig.model_validate(data)
+    header = (
+        f"# Written by mdfactory benchmark on {date.today()} from {sim_dir}\n"
+        f"# {rec.cpus} CPUs/simulation: {rec.ns_per_day:.2f} ns/day, "
+        f"{rec.efficiency:.0%} parallel efficiency\n"
+    )
+    output.write_text(header + yaml.safe_dump(data, sort_keys=False))
+    return output
+
+
+def production_ns(sim_dir: Path) -> float | None:
+    """Return the production length in ns from the system's production mdp."""
+    from mdfactory.orchestration.mdp import get_mdp_value, parse_mdp
     from mdfactory.orchestration.stages import STAGE_BY_NAME
-    from mdfactory.orchestration.trajectory import find_structure_file
 
-    logger.info(
-        f"CPU sweep for {system_path.name}: {counts} "
-        f"(allocation cpus={allocation_config.cpus_per_node}, efficiency >= "
-        f"{config.efficiency_threshold:.0%})"
-    )
+    parsed = parse_mdp(sim_dir / STAGE_BY_NAME["Production"].mdp_file)
+    nsteps, dt = get_mdp_value(parsed, "nsteps"), get_mdp_value(parsed, "dt")
+    if not nsteps or not dt or int(nsteps) < 0:
+        return None
+    return int(nsteps) * float(dt) / 1000.0
 
-    # The lock comes before the shared MDP write: every trial reads
-    # ``benchmark.mdp``, so a losing sweep regenerating it would mutate the
-    # winner's trials.
-    with _sweep_lock(system_path):
-        spec = STAGE_BY_NAME["Production"]
-        source_mdp = system_path / spec.mdp_file
-        if not source_mdp.exists():
-            raise FileNotFoundError(
-                f"Production MDP not found: {source_mdp}. "
-                "Benchmark requires a prepared simulation directory."
-            )
-        _generate_benchmark_mdp(
-            source_mdp,
-            system_path / BENCHMARK_MDP,
-            duration_ps=config.duration_ps,
-            extra_overrides=config.mdp_overrides,
+
+def prepare_sweep(
+    sim_dir: Path, config: "ExecutorConfig", cpu_counts: list[int], minutes: float
+) -> "SlurmExecutorConfig":
+    """Validate the inputs and return the single exclusive node the sweep runs in.
+
+    The allocation runs one worker so trials execute one after another, sized
+    to the largest count, with a walltime that covers every trial.
+    """
+    from mdfactory.orchestration.config import SlurmExecutorConfig
+    from mdfactory.orchestration.stages import STAGE_BY_NAME
+
+    if not isinstance(config, SlurmExecutorConfig):
+        raise BenchmarkError("The benchmark needs a SLURM config (provider: slurm).")
+    production = config.get_stage_config("Production")
+    if production.gres and "gpu" in production.gres.lower():
+        raise BenchmarkError("The CPU benchmark needs a config without GPU gres.")
+    if not cpu_counts or min(cpu_counts) < 1:
+        raise BenchmarkError("CPU counts must be positive integers.")
+    if minutes <= 0:
+        raise BenchmarkError("Trial minutes must be positive.")
+    spec = STAGE_BY_NAME["Production"]
+    missing = [
+        f for f in (spec.mdp_file, spec.gro_in, spec.prereq_cpt) if not (sim_dir / f).exists()
+    ]
+    if missing:
+        raise BenchmarkError(
+            f"{sim_dir} is not equilibrated (missing {', '.join(missing)}). "
+            f"Run: mdfactory simulate {sim_dir} --stages EM NVT NPT"
         )
 
-        structure = find_structure_file(system_path)
-        if not structure:
-            raise FileNotFoundError(f"No structure file found in {system_path}")
-
-        gmx_binary = getattr(allocation_config, "gmx_binary", "auto")
-        with parsl_session(allocation_config):
-            grompp_app = get_grompp_app()
-            mdrun_app = get_mdrun_app()
-            trials = [
-                _run_trial(system_path, n, spec, structure, grompp_app, mdrun_app, gmx_binary)
-                for n in counts
-            ]
-
-    result = BenchmarkResult(
-        system_path=str(system_path),
-        trials=trials,
-        efficiency_threshold=config.efficiency_threshold,
+    total = math.ceil(len(cpu_counts) * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
+    return config.model_copy(
+        update={
+            "nodes": 1,
+            "cpus_per_node": max(cpu_counts),
+            "exclusive": True,
+            "max_workers_per_node": 1,
+            "max_blocks": 1,
+            "retries": 0,
+            "cpu_affinity": "none",
+            "walltime": f"{total // 60:02d}:{total % 60:02d}:00",
+            "gmx_binary": production.gmx_binary,
+            "stage_overrides": {},
+        }
     )
-    result.save(system_path / RESULT_FILE)
-    logger.info(f"Benchmark results saved to {system_path / RESULT_FILE}")
-    return result
+
+
+def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) -> str:
+    """Return the CPU-only production mdrun script, time-boxed to ``minutes``."""
+    from mdfactory.orchestration.apps import _build_mdrun_script
+
+    return _build_mdrun_script(
+        "bench",
+        str(trial_dir),
+        ntasks=cpus,
+        disable_gpu=True,
+        gmx_binary=gmx_binary,
+        extra_flags=f"-nsteps -1 -maxh {minutes / 60:.4f} -resethway -noconfout",
+    )
+
+
+def _trial(trial_dir: str, cpus: int, script: str) -> Trial:
+    """Run one trial script on the worker, pinned to the node's first ``cpus`` cores.
+
+    Counts logical CPUs, so on nodes with SMT enabled a "CPU" is a hardware thread.
+    """
+    node = sorted(os.sched_getaffinity(0))
+    if cpus > len(node):
+        raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(node)}.")
+    os.sched_setaffinity(0, node[:cpus])
+    try:
+        with open(Path(trial_dir) / "mdrun.out", "w") as out:
+            subprocess.run(["bash", "-c", script], stdout=out, stderr=subprocess.STDOUT, check=True)
+    finally:
+        os.sched_setaffinity(0, node)
+    log = Path(trial_dir) / "bench.log"
+    return Trial(cpus, parse_ns_per_day(log.read_text()), len(node))
+
+
+def _result_or_failure(future: "AppFuture", cpus: int, trial_dir: Path) -> Trial:
+    try:
+        trial = future.result()
+    except Exception as exc:
+        logger.warning(f"cpus={cpus}: trial failed ({exc!s:.200}); see {trial_dir}/mdrun.out")
+        return Trial(cpus, None)
+    logger.info(f"cpus={cpus}: {trial.ns_per_day} ns/day")
+    return trial
+
+
+def run_sweep(
+    sim_dir: Path, allocation: "SlurmExecutorConfig", cpu_counts: list[int], minutes: float
+) -> list[Trial]:
+    """Build one production TPR and run every trial on the allocation's node."""
+    from parsl import python_app
+
+    from mdfactory.orchestration.apps import get_grompp_app
+    from mdfactory.orchestration.session import parsl_session
+    from mdfactory.orchestration.stages import STAGE_BY_NAME, stage_index_file
+    from mdfactory.setup.protein import min_gmx_version_for_topology
+
+    spec = STAGE_BY_NAME["Production"]
+    root = sim_dir / TRIAL_ROOT
+    shutil.rmtree(root, ignore_errors=True)
+    trial_dirs = {n: root / f"cpus{n}" for n in cpu_counts}
+    for trial_dir in trial_dirs.values():
+        trial_dir.mkdir(parents=True)
+        (trial_dir / TRIAL_TPR).symlink_to(f"../{TRIAL_TPR}")
+
+    with parsl_session(allocation):
+        grompp = get_grompp_app()(
+            mdp_file=spec.mdp_file,
+            gro_file=spec.gro_in,
+            top_file="topology.top",
+            tpr_file=f"{TRIAL_ROOT}/{TRIAL_TPR}",
+            work_dir=str(sim_dir),
+            cpt_file=spec.prereq_cpt,
+            maxwarn=spec.maxwarn,
+            min_gmx_version=min_gmx_version_for_topology(sim_dir / "topology.top"),
+            index_file=stage_index_file(sim_dir),
+            stdout=str(root / "grompp.out"),
+            stderr=str(root / "grompp.out"),
+        )
+        try:
+            grompp.result()
+        except Exception as exc:
+            raise BenchmarkError(f"grompp failed; see {root / 'grompp.out'}") from exc
+
+        run_trial = python_app(_trial)
+        futures = {
+            n: run_trial(str(d), n, trial_script(d, n, allocation.gmx_binary, minutes))
+            for n, d in trial_dirs.items()
+        }
+        return [_result_or_failure(f, n, trial_dirs[n]) for n, f in futures.items()]
