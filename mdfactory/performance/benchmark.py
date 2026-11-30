@@ -6,15 +6,17 @@ Both sweeps measure the campaign's own production mdrun of one equilibrated
 system, built once by :func:`build_tpr` and run time-boxed with ``-maxh`` and
 timed over its second half (``-resethway``). This module holds what the CPU
 sweep (:mod:`.cpu_benchmark`) and the GPU sweep (:mod:`.gpu_benchmark`) share:
-input checks, the TPR build, core pinning, log parsing, and the writer of the
-campaign config derived from the user's.
+input checks, the TPR build, pinned trial runs, log parsing, and the writer of
+the campaign config derived from the user's.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -38,12 +40,6 @@ class BenchmarkError(Exception):
     """A benchmark input or outcome that the user must fix."""
 
 
-def doublings(limit: int) -> list[int]:
-    """Return 1, 2, 4, ... up to ``limit``, plus ``limit`` itself when it is no power of two."""
-    counts = [2**i for i in range(limit.bit_length()) if 2**i <= limit]
-    return counts if counts[-1] == limit else [*counts, limit]
-
-
 def parse_ns_per_day(log_text: str) -> float | None:
     """Return the ns/day of the last ``Performance:`` line of an mdrun log."""
     values = _PERFORMANCE_RE.findall(log_text)
@@ -58,17 +54,6 @@ def read_ns_per_day(log: Path) -> float | None:
 def mdrun_time_box(minutes: float) -> str:
     """Return the mdrun flags that run for ``minutes`` and time only the second half."""
     return f"-nsteps -1 -maxh {minutes / 60:.4f} -resethway -noconfout"
-
-
-def pinned(cores: list[int], script: str) -> list[str]:
-    """Return the command that runs ``script`` with its threads confined to ``cores``."""
-    return ["taskset", "-c", ",".join(map(str, cores)), "bash", "-c", script]
-
-
-def sweep_walltime(trials: int, minutes: float) -> str:
-    """Return a SLURM walltime that covers ``trials`` sequential ``minutes`` trials."""
-    total = math.ceil(trials * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
-    return f"{total // 60:02d}:{total % 60:02d}:00"
 
 
 def is_gpu_config(config: "ExecutorConfig") -> bool:
@@ -108,23 +93,28 @@ def check_inputs(
     return config.get_stage_config("Production")
 
 
-def sweep_allocation(production: "SlurmExecutorConfig", trials: int, minutes: float) -> dict:
-    """Return the config fields of the one exclusive node a sweep runs on.
+def sweep_allocation(
+    config: "SlurmExecutorConfig", trials: int, minutes: float, **fields: object
+) -> "SlurmExecutorConfig":
+    """Return ``config`` as the one-node allocation a sweep runs in, with ``fields`` on top.
 
     One worker in one block runs the trials one after another, with the
     Production stage's binary and a walltime that covers every trial.
     """
-    return {
-        "nodes": 1,
-        "exclusive": True,
-        "max_workers_per_node": 1,
-        "max_blocks": 1,
-        "retries": 0,
-        "cpu_affinity": "none",
-        "walltime": sweep_walltime(trials, minutes),
-        "gmx_binary": production.gmx_binary,
-        "stage_overrides": {},
-    }
+    total = math.ceil(trials * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
+    return config.model_copy(
+        update={
+            "nodes": 1,
+            "max_workers_per_node": 1,
+            "max_blocks": 1,
+            "retries": 0,
+            "cpu_affinity": "none",
+            "walltime": f"{total // 60:02d}:{total % 60:02d}:00",
+            "gmx_binary": config.get_stage_config("Production").gmx_binary,
+            "stage_overrides": {},
+            **fields,
+        }
+    )
 
 
 def production_ns(sim_dir: Path) -> float | None:
@@ -178,6 +168,28 @@ def link_tpr(trial_dir: Path, root: Path) -> None:
     """Create ``trial_dir`` with a ``bench.tpr`` link to the sweep's shared TPR."""
     trial_dir.mkdir(parents=True)
     (trial_dir / TRIAL_TPR).symlink_to(root / TRIAL_TPR)
+
+
+def run_pinned(runs: list[tuple[Path, str, list[int]]]) -> list[float | None]:
+    """Run every ``(trial_dir, script, cores)`` at once, each pinned to its cores.
+
+    Each run's output goes to ``trial_dir/mdrun.out``; the result is each run's
+    ns/day from ``trial_dir/bench.log``, or None when it has no performance line.
+    Logical CPUs are counted, so with SMT a core here is a hardware thread.
+    """
+    node = os.sched_getaffinity(0)
+    for _, _, cores in runs:
+        if not set(cores) <= node:
+            raise BenchmarkError(f"Cores {cores} are not all available on this node.")
+    started = []
+    for trial_dir, script, cores in runs:
+        out = open(trial_dir / "mdrun.out", "w")
+        command = ["taskset", "-c", ",".join(map(str, cores)), "bash", "-c", script]
+        started.append((subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT), out))
+    for process, out in started:
+        process.wait()
+        out.close()
+    return [read_ns_per_day(trial_dir / "bench.log") for trial_dir, _, _ in runs]
 
 
 def write_campaign_config(

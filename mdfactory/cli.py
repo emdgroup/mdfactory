@@ -43,7 +43,6 @@ from .workflows import run_build_from_dict
 
 if TYPE_CHECKING:
     from .orchestration import ExecutorConfig
-    from .orchestration.config import SlurmExecutorConfig
 
 app = App(name="MDFactory", version=__version__)
 
@@ -804,59 +803,59 @@ def apply_settings(
 def _benchmark_cpu(
     sim_dir: Path,
     slurm: Path,
-    config: "SlurmExecutorConfig",
+    config: "ExecutorConfig",
     cpus: list[int] | None,
     efficiency: float,
     minutes: float,
     output: Path,
     dry_run: bool,
 ) -> None:
-    from .performance import benchmark as shared
     from .performance import cpu_benchmark as bench
+    from .performance.benchmark import TRIAL_ROOT, production_ns
 
-    counts = sorted(set(cpus or shared.doublings(config.cpus_per_node)))
-    allocation = bench.prepare_sweep(sim_dir, config, counts, minutes)
+    allocation, counts = bench.prepare_sweep(sim_dir, config, cpus, minutes)
     logger.info(
         f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
         f"(walltime {allocation.walltime})"
     )
     if dry_run:
-        trial_dir = sim_dir / shared.TRIAL_ROOT / f"cpus{max(counts)}"
+        trial_dir = sim_dir / TRIAL_ROOT / f"cpus{max(counts)}"
         logger.info(bench.trial_script(trial_dir, max(counts), allocation.gmx_binary, minutes))
         return
     trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
     rec = bench.recommend(trials, efficiency)
-    print(bench.format_report(trials, rec, shared.production_ns(sim_dir)))
+    print(bench.format_report(trials, rec, production_ns(sim_dir)))
     bench.freeze_config(slurm, rec, output, sim_dir)
 
 
 def _benchmark_gpu(
     sim_dir: Path,
     slurm: Path,
-    config: "SlurmExecutorConfig",
+    config: "ExecutorConfig",
     sims: list[int] | None,
     min_speed: float,
     minutes: float,
     output: Path,
     dry_run: bool,
 ) -> None:
-    from .performance import benchmark as shared
     from .performance import gpu_benchmark as bench
+    from .performance.benchmark import TRIAL_ROOT, production_ns
 
-    counts = sorted(set(sims or bench.DEFAULT_SIMS_PER_GPU))
-    plan = bench.prepare_sweep(sim_dir, config, counts, minutes)
+    allocation, counts, gpus = bench.prepare_sweep(sim_dir, config, sims, minutes)
     logger.info(
-        f"Sweep {counts} simulations on one GPU with {plan.allocation.cpus_per_node} CPUs, "
-        f"{minutes:g} min each (walltime {plan.allocation.walltime})"
+        f"Sweep {counts} simulations on one GPU with {allocation.cpus_per_node} CPUs, "
+        f"{minutes:g} min each (walltime {allocation.walltime})"
     )
     if dry_run:
-        copy_dir = sim_dir / shared.TRIAL_ROOT / f"sims{max(counts)}" / "copy0"
-        cpus = plan.allocation.cpus_per_node // max(counts)
-        logger.info(bench.copy_script(copy_dir, cpus, plan.allocation.gmx_binary, minutes))
+        n = max(counts)
+        copy_dir = sim_dir / TRIAL_ROOT / f"sims{n}" / "copy0"
+        cpus_per_sim = allocation.cpus_per_node // n
+        script = bench.copy_script(copy_dir, cpus_per_sim, allocation.gmx_binary, minutes, n > 1)
+        logger.info(script)
         return
-    trials = bench.run_sweep(sim_dir, plan, counts, minutes)
-    rec = bench.recommend(trials, min_speed, plan.gpus_per_job)
-    print(bench.format_report(trials, rec, shared.production_ns(sim_dir)))
+    trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
+    rec = bench.recommend(trials, min_speed, gpus)
+    print(bench.format_report(trials, rec, production_ns(sim_dir)))
     bench.freeze_config(slurm, rec, output, sim_dir)
 
 

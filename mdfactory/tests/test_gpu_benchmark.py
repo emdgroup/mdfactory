@@ -13,6 +13,7 @@ from mdfactory.cli import benchmark
 from mdfactory.orchestration.config import ExecutorConfig
 from mdfactory.performance.benchmark import BenchmarkError
 from mdfactory.performance.gpu_benchmark import (
+    MPS_ENV,
     MPS_START,
     GpuTrial,
     Sharing,
@@ -107,21 +108,42 @@ def test_more_simulations_than_cores_is_rejected():
 
 
 def test_a_copy_runs_the_production_mdrun_on_its_visible_gpu(tmp_path):
-    script = copy_script(tmp_path, 4, "gmx", 6.0)
+    script = copy_script(tmp_path, 4, "gmx", 6.0, mps=False)
     assert "NTHR=4" in script
     assert "-nb gpu -pme gpu -nsteps -1 -maxh 0.1000 -resethway -noconfout" in script
     assert "gpu_id" not in script
+    assert MPS_ENV not in script
+
+
+def test_a_shared_copy_joins_the_trials_mps_daemon(tmp_path):
+    assert copy_script(tmp_path, 4, "gmx", 6.0, mps=True).startswith(MPS_ENV + "\n")
 
 
 def test_sweep_uses_one_gpu_and_its_share_of_the_jobs_cpus(tmp_path):
-    plan = prepare_sweep(
-        _equilibrated(tmp_path / "sim"), ExecutorConfig.from_yaml(_config(tmp_path)), [1, 2, 4], 5.0
+    config = ExecutorConfig.from_yaml(_config(tmp_path))
+    allocation, counts, gpus = prepare_sweep(
+        _equilibrated(tmp_path / "sim"), config, [4, 1, 2], 5.0
     )
-    allocation = plan.allocation
-    assert (plan.gres_prefix, plan.gpus_per_job) == ("gpu", 4)
+    assert (counts, gpus) == ([1, 2, 4], 4)
     assert (allocation.gres, allocation.cpus_per_node, allocation.nodes) == ("gpu:1", 8, 1)
-    assert (allocation.exclusive, allocation.max_workers_per_node) == (True, 1)
+    assert (allocation.max_workers_per_node, allocation.available_accelerators) == (1, 0)
     assert allocation.walltime == "00:31:00"
+
+
+def test_sweep_keeps_the_jobs_placement_instead_of_taking_a_whole_node(tmp_path):
+    config = ExecutorConfig.from_yaml(_config(tmp_path))
+    allocation, _, _ = prepare_sweep(_equilibrated(tmp_path / "sim"), config, None, 5.0)
+    assert allocation.exclusive is False
+
+
+@pytest.mark.parametrize(
+    ("cpus_per_node", "expected"), [(32, [1, 2, 4, 8]), (64, [1, 2, 4, 8, 16])]
+)
+def test_default_gpu_sweep_fits_one_gpus_cpus(tmp_path, cpus_per_node, expected):
+    text = GPU_YAML.replace("cpus_per_node: 32", f"cpus_per_node: {cpus_per_node}")
+    config = ExecutorConfig.from_yaml(_config(tmp_path, text))
+    _, counts, _ = prepare_sweep(_equilibrated(tmp_path / "sim"), config, None, 5.0)
+    assert counts == expected
 
 
 def test_sweep_needs_a_cpu_per_copy_of_one_gpus_share(tmp_path):
@@ -156,7 +178,7 @@ def _fake_node(monkeypatch, cores: int, write_logs: int) -> list:
             return 0
 
     monkeypatch.setattr("mdfactory.performance.gpu_benchmark.subprocess.run", run)
-    monkeypatch.setattr("mdfactory.performance.gpu_benchmark.subprocess.Popen", Copy)
+    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.Popen", Copy)
     return commands
 
 

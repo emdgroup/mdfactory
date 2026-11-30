@@ -1,7 +1,8 @@
 # ABOUTME: Tests for the pieces shared by the CPU and GPU benchmarks
-# ABOUTME: Covers log parsing, default sweeps, pinning, inputs and the campaign config writer
+# ABOUTME: Covers log parsing, pinned runs, inputs, allocation and the campaign config writer
 """Tests for mdfactory.performance.benchmark."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -12,12 +13,12 @@ from mdfactory.orchestration.environment import EnvironmentConfig
 from mdfactory.performance.benchmark import (
     BenchmarkError,
     check_inputs,
-    doublings,
     is_gpu_config,
     mdrun_time_box,
     parse_ns_per_day,
-    pinned,
     production_ns,
+    run_pinned,
+    sweep_allocation,
     write_campaign_config,
 )
 
@@ -53,20 +54,56 @@ def test_a_log_without_performance_line_yields_no_throughput():
     assert parse_ns_per_day("Fatal error: something broke\n") is None
 
 
-@pytest.mark.parametrize(
-    ("limit", "expected"),
-    [(1, [1]), (8, [1, 2, 4, 8]), (48, [1, 2, 4, 8, 16, 32, 48]), (64, [1, 2, 4, 8, 16, 32, 64])],
-)
-def test_default_sweep_doubles_up_to_the_configured_node_size(limit, expected):
-    assert doublings(limit) == expected
-
-
 def test_trials_are_time_boxed_and_timed_over_their_second_half():
     assert mdrun_time_box(6.0) == "-nsteps -1 -maxh 0.1000 -resethway -noconfout"
 
 
-def test_a_pinned_command_confines_the_script_to_the_given_cores():
-    assert pinned([4, 5], "gmx mdrun") == ["taskset", "-c", "4,5", "bash", "-c", "gmx mdrun"]
+class _Process:
+    """Stand-in for subprocess.Popen that writes the run's log and records its command."""
+
+    commands: list = []
+
+    def __init__(self, command, stdout, stderr):
+        _Process.commands.append(command)
+        trial_dir = Path(stdout.name).parent
+        if trial_dir.name != "silent":
+            (trial_dir / "bench.log").write_text(MDRUN_LOG_TAIL)
+
+    def wait(self):
+        return 0
+
+
+def test_runs_start_together_each_pinned_to_its_cores(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(4)), raising=False)
+    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.Popen", _Process)
+    _Process.commands = []
+    runs = []
+    for name in ("a", "silent"):
+        (tmp_path / name).mkdir()
+        runs.append((tmp_path / name, f"run {name}", [0, 1] if name == "a" else [2, 3]))
+
+    assert run_pinned(runs) == [57.6, None]
+    assert _Process.commands == [
+        ["taskset", "-c", "0,1", "bash", "-c", "run a"],
+        ["taskset", "-c", "2,3", "bash", "-c", "run silent"],
+    ]
+    assert (tmp_path / "a" / "mdrun.out").exists()
+
+
+def test_runs_on_cores_outside_the_node_are_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    with pytest.raises(BenchmarkError):
+        run_pinned([(tmp_path, "run", [1, 2])])
+
+
+def test_a_sweep_allocation_is_one_worker_on_one_node_for_every_trial():
+    config = SlurmExecutorConfig(
+        **_slurm(nodes=4, max_blocks=8, gmx_binary="gmx", walltime="24h", exclusive=True)
+    )
+    allocation = sweep_allocation(config, 4, 5.0, cpus_per_node=8)
+    assert (allocation.nodes, allocation.max_blocks, allocation.max_workers_per_node) == (1, 1, 1)
+    assert (allocation.cpus_per_node, allocation.walltime) == (8, "00:38:00")
+    assert (allocation.gmx_binary, allocation.exclusive, allocation.retries) == ("gmx", True, 0)
 
 
 @pytest.mark.parametrize(

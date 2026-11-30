@@ -4,8 +4,8 @@
 
 Runs the production mdrun of one equilibrated system at increasing core counts
 on one exclusive node, picks the highest count whose parallel efficiency stays
-at or above a threshold, and writes a campaign config that packs that many
-cores per simulation onto each node.
+at or above a threshold, and writes a campaign-ready SLURM config that packs
+that many cores per simulation onto each node.
 
 Each trial is pinned to the node's first N cores, the contiguous placement
 Parsl's ``cpu_affinity: block`` gives packed campaign workers.
@@ -14,7 +14,6 @@ Parsl's ``cpu_affinity: block`` gives packed campaign workers.
 from __future__ import annotations
 
 import os
-import subprocess
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -30,8 +29,7 @@ from mdfactory.performance.benchmark import (
     is_gpu_config,
     link_tpr,
     mdrun_time_box,
-    pinned,
-    read_ns_per_day,
+    run_pinned,
     sweep_allocation,
     write_campaign_config,
 )
@@ -60,6 +58,12 @@ class Recommendation:
     efficiency: float
     sims_per_node: int
     node_cpus: int
+
+
+def doublings(limit: int) -> list[int]:
+    """Return 1, 2, 4, ... up to ``limit``, plus ``limit`` itself when it is no power of two."""
+    counts = [2**i for i in range(limit.bit_length()) if 2**i <= limit]
+    return counts if counts[-1] == limit else [*counts, limit]
 
 
 def efficiencies(trials: list[Trial]) -> dict[int, float]:
@@ -146,14 +150,22 @@ def freeze_config(slurm_yaml: Path, rec: Recommendation, output: Path, sim_dir: 
 
 
 def prepare_sweep(
-    sim_dir: Path, config: "ExecutorConfig", cpu_counts: list[int], minutes: float
-) -> "SlurmExecutorConfig":
-    """Validate the inputs and return the one exclusive node sized to the largest count."""
-    production = check_inputs(sim_dir, config, cpu_counts, minutes)
+    sim_dir: Path, config: "ExecutorConfig", cpu_counts: list[int] | None, minutes: float
+) -> tuple["SlurmExecutorConfig", list[int]]:
+    """Validate the inputs and return the sweep's node and the counts it measures.
+
+    Without ``cpu_counts`` the sweep doubles up to the config's ``cpus_per_node``,
+    so it always fits the node the campaign runs on. The node is exclusive and
+    sized to the largest count.
+    """
+    counts = sorted(set(cpu_counts or doublings(getattr(config, "cpus_per_node", 1))))
+    check_inputs(sim_dir, config, counts, minutes)
     if is_gpu_config(config):
         raise BenchmarkError("The CPU benchmark needs a config without GPU gres.")
-    fields = sweep_allocation(production, len(cpu_counts), minutes)
-    return config.model_copy(update={**fields, "cpus_per_node": max(cpu_counts)})
+    allocation = sweep_allocation(
+        config, len(counts), minutes, cpus_per_node=max(counts), exclusive=True
+    )
+    return allocation, counts
 
 
 def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) -> str:
@@ -171,18 +183,12 @@ def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) ->
 
 
 def _trial(trial_dir: str, cpus: int, script: str) -> Trial:
-    """Run one trial script on the worker's node, pinned to its first ``cpus`` cores.
-
-    Counts logical CPUs, so on nodes with SMT enabled a "CPU" is a hardware thread.
-    """
+    """Run one trial on the worker's node, pinned to its first ``cpus`` cores."""
     node = sorted(os.sched_getaffinity(0))
     if cpus > len(node):
         raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(node)}.")
-    with open(Path(trial_dir) / "mdrun.out", "w") as out:
-        subprocess.run(
-            pinned(node[:cpus], script), stdout=out, stderr=subprocess.STDOUT, check=True
-        )
-    return Trial(cpus, read_ns_per_day(Path(trial_dir) / "bench.log"), len(node))
+    [ns_per_day] = run_pinned([(Path(trial_dir), script, node[:cpus])])
+    return Trial(cpus, ns_per_day, len(node))
 
 
 def _result_or_failure(future: "AppFuture", cpus: int, trial_dir: Path) -> Trial:
