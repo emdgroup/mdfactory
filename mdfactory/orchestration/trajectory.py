@@ -38,7 +38,7 @@ def find_structure_file(sim_dir: Path) -> Path | None:
     Checks candidates in GROMACS output priority order so that the most
     equilibrated coordinates are used when available.  This is the canonical
     priority list shared by trajectory validation (this module) and benchmark
-    pre-processing (:mod:`mdfactory.performance.benchmark`).
+    pre-processing.
 
     The candidate list is derived from
     :data:`~mdfactory.orchestration.stages.STAGE_REGISTRY` at import time

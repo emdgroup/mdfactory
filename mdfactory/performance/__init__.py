@@ -11,11 +11,11 @@ slurm_config
     ``BaseSlurmConfig`` provides 3-tier autodiscovery for account and partition.
     ``SlurmConfig`` is the submitit backend configuration.
 benchmark
+    Pieces shared by the single-node benchmarks: inputs, TPR, pinning, config writer.
+cpu_benchmark
     Single-node CPU scalability benchmark that writes a campaign SLURM config.
 gpu_benchmark
-    Single-node GPU sharing benchmark that writes a campaign SLURM config.
-mps
-    CUDA MPS daemon commands for sharing one GPU between simulations.
+    Single-node GPU sharing benchmark (CUDA MPS) that writes a campaign SLURM config.
 """
 
 from mdfactory.performance import cluster

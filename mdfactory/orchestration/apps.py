@@ -106,8 +106,10 @@ def _resolve_gpu_flags(has_gpu: bool, pme_gpu: bool) -> str:
     """
     if not has_gpu:
         return ""
+    # No -gpu_id: the scheduler or Parsl restricts CUDA_VISIBLE_DEVICES to the
+    # worker's GPU, which CUDA renumbers as device 0, so a physical id would not exist.
     pme_flag = "-pme gpu" if pme_gpu else "-pme cpu"
-    return f"-nb gpu {pme_flag} -gpu_id $GPU_ID"
+    return f"-nb gpu {pme_flag}"
 
 
 def _resolve_restart_flags(restart_from_cpt: str) -> str:
@@ -179,7 +181,7 @@ def _assemble_mdrun_command(
     thread_flags : str
         Thread-count flags (``"-ntomp $NTHR"``, ``"-nt $NTHR"``, etc.).
     gpu_flags : str
-        GPU offload flags (``"-nb gpu -pme gpu -gpu_id $GPU_ID"`` or ``""``).
+        GPU offload flags (``"-nb gpu -pme gpu"`` or ``""``).
 
     Returns
     -------
@@ -206,7 +208,7 @@ def _assemble_mdrun_command(
 # ---------------------------------------------------------------------------
 
 
-def _build_env_preamble(work_dir: str, nthr_expr: str, has_gpu: bool) -> str:
+def _build_env_preamble(work_dir: str, nthr_expr: str) -> str:
     """Emit the environment-setup lines for the bash script.
 
     No conditional branching — all lines are unconditional assignments.
@@ -217,8 +219,6 @@ def _build_env_preamble(work_dir: str, nthr_expr: str, has_gpu: bool) -> str:
         Absolute path to simulation directory (``cd`` target).
     nthr_expr : str
         Expression to assign to NTHR (from :func:`_resolve_thread_count_expr`).
-    has_gpu : bool
-        When ``True``, include the ``GPU_ID`` assignment.
 
     Returns
     -------
@@ -232,24 +232,12 @@ def _build_env_preamble(work_dir: str, nthr_expr: str, has_gpu: bool) -> str:
     1. ``set -euo pipefail``
     2. ``cd <work_dir>``
     3. ``NTHR=<nthr_expr>``
-    4. ``GPU_ID=${CUDA_VISIBLE_DEVICES%%,*}`` — only when ``has_gpu=True``
-    5. ``export OMP_NUM_THREADS=$NTHR``
-
-    The GPU_ID assignment precedes the export so the export line is always the
-    final line of the preamble section.
+    4. ``export OMP_NUM_THREADS=$NTHR``
 
     """
-    lines = [
-        "set -euo pipefail",
-        f"cd {work_dir}",
-        f"NTHR={nthr_expr}",
-    ]
-    if has_gpu:
-        # Use :- instead of %%,* so CUDA_VISIBLE_DEVICES unset → empty string
-        # rather than aborting under set -u on CPU-only hosts.
-        lines.append("GPU_ID=${CUDA_VISIBLE_DEVICES:-}")
-    lines.append("export OMP_NUM_THREADS=$NTHR")
-    return "\n".join(lines)
+    return "\n".join(
+        ["set -euo pipefail", f"cd {work_dir}", f"NTHR={nthr_expr}", "export OMP_NUM_THREADS=$NTHR"]
+    )
 
 
 def _build_gmx_detect_block(gmx_extra: str = "", gmx_mpi_extra: str = "") -> str:
@@ -680,7 +668,7 @@ def _build_mdrun_script(
         command = f"{command} {extra_flags}"
 
     # Layer 3 + 4: assemble script sections; join with newlines.
-    sections = [_build_env_preamble(work_dir, nthr_expr, has_gpu)]
+    sections = [_build_env_preamble(work_dir, nthr_expr)]
     if gmx_binary == "auto":
         sections.append(_build_binary_detection_preamble(has_gpu))
     sections.append(

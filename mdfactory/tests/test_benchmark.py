@@ -1,56 +1,33 @@
-# ABOUTME: Tests for the single-node CPU scalability benchmark
-# ABOUTME: Covers log parsing, efficiency, recommendation, frozen config and the CLI
+# ABOUTME: Tests for the pieces shared by the CPU and GPU benchmarks
+# ABOUTME: Covers log parsing, default sweeps, pinning, inputs and the campaign config writer
 """Tests for mdfactory.performance.benchmark."""
 
-import os
 from pathlib import Path
 
 import pytest
+import yaml
 
-from mdfactory.cli import benchmark
 from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
+from mdfactory.orchestration.environment import EnvironmentConfig
 from mdfactory.performance.benchmark import (
     BenchmarkError,
-    Recommendation,
-    Trial,
-    _trial,
-    campaign_fields,
+    check_inputs,
     doublings,
-    efficiencies,
-    format_report,
-    freeze_config,
+    is_gpu_config,
+    mdrun_time_box,
     parse_ns_per_day,
-    prepare_sweep,
+    pinned,
     production_ns,
-    recommend,
-    trial_script,
+    write_campaign_config,
 )
 
 MDRUN_LOG_TAIL = """
-               Core t (s)   Wall t (s)        (%)
-       Time:     1200.000      150.000      800.0
                  (ns/day)    (hour/ns)
 Performance:       57.600        0.417
 Finished mdrun on rank 0
 """
 
-# ns/day measured on a 128-CPU node: efficiency 1.0, 0.95, 0.85, 0.7
-SCALING = [(1, 10.0), (2, 19.0), (4, 34.0), (8, 56.0)]
-
-SLURM_YAML = """\
-provider: slurm
-account: chem
-partition: cpu
-walltime: 24h
-cpus_per_node: 12
-stage_overrides:
-  EM:
-    cpus_per_node: 4
-"""
-
-
-def _trials(points=SCALING, node_cpus=128):
-    return [Trial(cpus, ns, node_cpus) for cpus, ns in points]
+GLOBAL_ENV = EnvironmentConfig(modules=["gromacs/2026"], extra_init="source /opt/gmx.sh")
 
 
 def _equilibrated(sim_dir: Path) -> Path:
@@ -59,8 +36,13 @@ def _equilibrated(sim_dir: Path) -> Path:
     return sim_dir
 
 
-def _slurm_config(**fields) -> SlurmExecutorConfig:
-    return SlurmExecutorConfig(account="chem", partition="cpu", **fields)
+def _write(path: Path, data: dict) -> Path:
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+def _slurm(**fields) -> dict:
+    return {"provider": "slurm", "account": "chem", "partition": "p", **fields}
 
 
 def test_performance_is_read_from_the_last_performance_line():
@@ -71,151 +53,93 @@ def test_a_log_without_performance_line_yields_no_throughput():
     assert parse_ns_per_day("Fatal error: something broke\n") is None
 
 
-def test_efficiency_is_relative_to_the_smallest_successful_count():
-    eff = efficiencies(_trials([(1, None), (2, 20.0), (4, 30.0)]))
-    assert eff == {2: 1.0, 4: 0.75}
-
-
-def test_recommendation_is_the_highest_count_at_or_above_the_threshold():
-    rec = recommend(_trials(), 0.75)
-    assert (rec.cpus, rec.sims_per_node, rec.node_cpus) == (4, 32, 128)
-    assert rec.efficiency == pytest.approx(0.85)
-
-
-def test_a_lower_threshold_justifies_more_cores():
-    assert recommend(_trials(), 0.7).cpus == 8
-
-
-def test_a_sweep_without_any_throughput_cannot_recommend():
-    with pytest.raises(BenchmarkError):
-        recommend(_trials([(1, None), (2, None)]), 0.75)
-
-
-def test_threshold_outside_unit_interval_is_rejected():
-    with pytest.raises(BenchmarkError):
-        recommend(_trials(), 75)
-
-
-def test_packed_campaign_uses_exclusive_nodes_with_one_pinned_worker_per_simulation():
-    rec = Recommendation(cpus=8, ns_per_day=56.0, efficiency=0.7, sims_per_node=16, node_cpus=128)
-    assert campaign_fields(rec) == {
-        "cpus_per_node": 128,
-        "max_workers_per_node": 16,
-        "cpu_affinity": "block",
-        "exclusive": True,
-    }
-
-
-def test_a_node_sized_simulation_does_not_request_exclusive():
-    rec = Recommendation(cpus=64, ns_per_day=90.0, efficiency=0.8, sims_per_node=1, node_cpus=64)
-    assert "exclusive" not in campaign_fields(rec)
-
-
-def test_report_lists_every_trial_and_the_recommendation():
-    trials = _trials([*SCALING, (16, None)])
-    report = format_report(trials, recommend(trials, 0.75), production_ns=100.0)
-    assert "failed" in report
-    assert "Recommended: 4 CPUs per simulation (85% efficiency), 32 simulation(s)" in report
-    assert "~70.6 h per simulation" in report
-
-
-def test_frozen_config_keeps_user_fields_and_loads_as_executor_config(tmp_path):
-    slurm = tmp_path / "cpu.yaml"
-    slurm.write_text(SLURM_YAML)
-    out = freeze_config(
-        slurm, recommend(_trials(), 0.75), tmp_path / "cpu.benchmark.yaml", tmp_path
-    )
-
-    config = ExecutorConfig.from_yaml(out)
-    assert slurm.read_text() == SLURM_YAML
-    assert (config.account, config.walltime) == ("chem", "24:00:00")
-    assert (config.cpus_per_node, config.max_workers_per_node) == (128, 32)
-    assert config.cpu_affinity == "block"
-    assert config.stage_overrides == {}
-
-
-def test_frozen_config_never_overwrites_the_input(tmp_path):
-    slurm = tmp_path / "cpu.yaml"
-    slurm.write_text(SLURM_YAML)
-    with pytest.raises(BenchmarkError):
-        freeze_config(slurm, recommend(_trials(), 0.75), slurm, tmp_path)
-
-
-def test_production_length_comes_from_the_production_mdp(tmp_path):
-    assert production_ns(_equilibrated(tmp_path)) == 100.0
-
-
-def test_sweep_runs_on_one_exclusive_node_sized_to_the_largest_count(tmp_path):
-    allocation = prepare_sweep(_equilibrated(tmp_path), _slurm_config(), [1, 2, 4, 8], 5.0)
-    assert (allocation.nodes, allocation.cpus_per_node, allocation.exclusive) == (1, 8, True)
-    assert (allocation.max_workers_per_node, allocation.max_blocks) == (1, 1)
-    assert allocation.walltime == "00:38:00"
-
-
-def test_sweep_requires_an_equilibrated_system(tmp_path):
-    with pytest.raises(BenchmarkError, match="npt.cpt"):
-        prepare_sweep(tmp_path, _slurm_config(), [1, 2], 5.0)
-
-
-@pytest.mark.parametrize(
-    "config",
-    [ExecutorConfig(), _slurm_config(gres="gpu:1")],
-    ids=["local", "gpu"],
-)
-def test_sweep_requires_a_cpu_slurm_config(tmp_path, config):
-    with pytest.raises(BenchmarkError):
-        prepare_sweep(_equilibrated(tmp_path), config, [1, 2], 5.0)
-
-
-def test_trial_runs_the_production_mdrun_cpu_only_and_time_boxed(tmp_path):
-    script = trial_script(tmp_path, 8, "gmx", 6.0)
-    assert "NTHR=8" in script
-    assert (
-        "gmx mdrun -deffnm bench -nt $NTHR -nsteps -1 -maxh 0.1000 -resethway -noconfout" in script
-    )
-    assert "-nb gpu" not in script
-
-
-def test_trial_pins_mdrun_to_the_first_cores_and_reads_its_log(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        (tmp_path / "bench.log").write_text(MDRUN_LOG_TAIL)
-
-    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.run", run)
-
-    assert _trial(str(tmp_path), 2, "gmx mdrun") == Trial(2, 57.6, 4)
-    assert calls == [["taskset", "-c", "0,1", "bash", "-c", "gmx mdrun"]]
-
-
-def test_trial_larger_than_the_node_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
-    with pytest.raises(BenchmarkError):
-        _trial(str(tmp_path), 4, "true")
-
-
-def test_dry_run_writes_nothing(tmp_path):
-    (tmp_path / "sim").mkdir()
-    sim = _equilibrated(tmp_path / "sim")
-    slurm = tmp_path / "cpu.yaml"
-    slurm.write_text(SLURM_YAML)
-
-    benchmark(sim, slurm, cpus=[1, 2], dry_run=True)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["cpu.yaml", "sim"]
-
-
-def test_cli_rejects_an_unequilibrated_system(tmp_path):
-    slurm = tmp_path / "cpu.yaml"
-    slurm.write_text(SLURM_YAML)
-    with pytest.raises(SystemExit):
-        benchmark(tmp_path, slurm)
-
-
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [(1, [1]), (8, [1, 2, 4, 8]), (48, [1, 2, 4, 8, 16, 32, 48]), (64, [1, 2, 4, 8, 16, 32, 64])],
 )
 def test_default_sweep_doubles_up_to_the_configured_node_size(limit, expected):
     assert doublings(limit) == expected
+
+
+def test_trials_are_time_boxed_and_timed_over_their_second_half():
+    assert mdrun_time_box(6.0) == "-nsteps -1 -maxh 0.1000 -resethway -noconfout"
+
+
+def test_a_pinned_command_confines_the_script_to_the_given_cores():
+    assert pinned([4, 5], "gmx mdrun") == ["taskset", "-c", "4,5", "bash", "-c", "gmx mdrun"]
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (ExecutorConfig(), False),
+        (SlurmExecutorConfig(**_slurm()), False),
+        (SlurmExecutorConfig(**_slurm(gres="gpu:2")), True),
+        (SlurmExecutorConfig(**_slurm(stage_overrides={"Production": {"gres": "gpu:1"}})), True),
+    ],
+    ids=["local", "cpu", "gpu", "gpu-production-only"],
+)
+def test_the_production_stage_decides_whether_a_config_is_a_gpu_config(config, expected):
+    assert is_gpu_config(config) is expected
+
+
+def test_inputs_need_an_equilibrated_system(tmp_path):
+    with pytest.raises(BenchmarkError, match="npt.cpt"):
+        check_inputs(tmp_path, SlurmExecutorConfig(**_slurm()), [1, 2], 5.0)
+
+
+@pytest.mark.parametrize(("counts", "minutes"), [([], 5.0), ([0, 2], 5.0), ([1], 0.0)])
+def test_inputs_need_positive_counts_and_minutes(tmp_path, counts, minutes):
+    with pytest.raises(BenchmarkError):
+        check_inputs(_equilibrated(tmp_path), SlurmExecutorConfig(**_slurm()), counts, minutes)
+
+
+def test_inputs_need_a_slurm_config(tmp_path):
+    with pytest.raises(BenchmarkError):
+        check_inputs(_equilibrated(tmp_path), ExecutorConfig(), [1], 5.0)
+
+
+def test_production_length_comes_from_the_production_mdp(tmp_path):
+    assert production_ns(_equilibrated(tmp_path)) == 100.0
+
+
+def test_campaign_config_never_overwrites_the_input(tmp_path):
+    slurm = _write(tmp_path / "in.yaml", _slurm())
+    with pytest.raises(BenchmarkError):
+        write_campaign_config(slurm, {}, slurm, "")
+
+
+def test_campaign_config_keeps_non_cpu_stage_overrides(tmp_path):
+    overrides = {"EM": {"cpus_per_node": 4, "gmx_binary": "gmx"}, "NVT": {"cpus_per_node": 2}}
+    slurm = _write(tmp_path / "in.yaml", _slurm(stage_overrides=overrides))
+    out = write_campaign_config(slurm, {"cpus_per_node": 16}, tmp_path / "out.yaml", "# h\n")
+
+    config = ExecutorConfig.from_yaml(out)
+    assert config.stage_overrides == {"EM": {"gmx_binary": "gmx"}}
+    assert out.read_text().startswith("# h\n")
+
+
+def test_campaign_init_runs_before_the_users_own_init(tmp_path):
+    env = {"modules": ["gromacs/2026"], "extra_init": "source /opt/gmx.sh"}
+    slurm = _write(tmp_path / "in.yaml", _slurm(environment=env))
+    out = write_campaign_config(slurm, {}, tmp_path / "out.yaml", "", extra_init="start-mps")
+
+    environment = ExecutorConfig.from_yaml(out).environment
+    assert environment.modules == ["gromacs/2026"]
+    assert environment.extra_init == "start-mps; source /opt/gmx.sh"
+
+
+def test_campaign_init_keeps_the_global_environment_a_config_relied_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(EnvironmentConfig, "load_global", classmethod(lambda cls: GLOBAL_ENV))
+    slurm = _write(tmp_path / "in.yaml", _slurm())
+    out = write_campaign_config(slurm, {}, tmp_path / "out.yaml", "", extra_init="start-mps")
+
+    environment = ExecutorConfig.from_yaml(out).environment
+    assert environment.modules == ["gromacs/2026"]
+    assert environment.extra_init == "start-mps; source /opt/gmx.sh"
+
+
+def test_a_config_without_campaign_init_keeps_using_the_global_environment(tmp_path):
+    slurm = _write(tmp_path / "in.yaml", _slurm())
+    out = write_campaign_config(slurm, {"cpus_per_node": 8}, tmp_path / "out.yaml", "")
+    assert "environment" not in yaml.safe_load(out.read_text())
