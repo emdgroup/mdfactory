@@ -127,7 +127,7 @@ The system must have finished NPT (`mdfactory simulate <dir> --stages EM NVT NPT
 Options:
 
 - `--slurm` — CPU SLURM config to benchmark with; it is read, never modified (required)
-- `--cpus` — CPUs per simulation to sweep (default: `1 2 4 8 16 32 64`)
+- `--cpus` — CPUs per simulation to sweep (default: `1 2 4 …` doubling up to the config's `cpus_per_node`, which should be the node's CPU count)
 - `--efficiency` — minimum parallel efficiency (default: `0.75`)
 - `--minutes` — wall time per trial (default: `5`)
 - `--output` — campaign config to write (default: `<slurm>.benchmark.yaml`)

@@ -15,6 +15,7 @@ from mdfactory.performance.benchmark import (
     Trial,
     _trial,
     campaign_fields,
+    doublings,
     efficiencies,
     format_report,
     freeze_config,
@@ -175,14 +176,18 @@ def test_trial_runs_the_production_mdrun_cpu_only_and_time_boxed(tmp_path):
     assert "-nb gpu" not in script
 
 
-def test_trial_pins_to_the_first_cores_and_restores_affinity(tmp_path, monkeypatch):
-    masks = []
+def test_trial_pins_mdrun_to_the_first_cores_and_reads_its_log(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
-    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, m: masks.append(m), raising=False)
-    script = f"echo '{MDRUN_LOG_TAIL}' > {tmp_path}/bench.log"
+    calls = []
 
-    assert _trial(str(tmp_path), 2, script) == Trial(2, 57.6, 4)
-    assert masks == [[0, 1], [0, 1, 2, 3]]
+    def run(command, **kwargs):
+        calls.append(command)
+        (tmp_path / "bench.log").write_text(MDRUN_LOG_TAIL)
+
+    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.run", run)
+
+    assert _trial(str(tmp_path), 2, "gmx mdrun") == Trial(2, 57.6, 4)
+    assert calls == [["taskset", "-c", "0,1", "bash", "-c", "gmx mdrun"]]
 
 
 def test_trial_larger_than_the_node_is_rejected(tmp_path, monkeypatch):
@@ -206,3 +211,11 @@ def test_cli_rejects_an_unequilibrated_system(tmp_path):
     slurm.write_text(SLURM_YAML)
     with pytest.raises(SystemExit):
         benchmark(tmp_path, slurm)
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(1, [1]), (8, [1, 2, 4, 8]), (48, [1, 2, 4, 8, 16, 32, 48]), (64, [1, 2, 4, 8, 16, 32, 64])],
+)
+def test_default_sweep_doubles_up_to_the_configured_node_size(limit, expected):
+    assert doublings(limit) == expected

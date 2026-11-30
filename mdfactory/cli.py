@@ -807,7 +807,8 @@ def benchmark(
     cpus: Annotated[
         list[int] | None,
         Parameter(
-            help="CPUs per simulation to sweep (default: 1 2 4 ... 64)", consume_multiple=True
+            help="CPUs per simulation to sweep (default: 1 2 4 ... up to cpus_per_node)",
+            consume_multiple=True,
         ),
     ] = None,
     efficiency: Annotated[float, Parameter(help="Minimum parallel efficiency")] = 0.75,
@@ -837,10 +838,12 @@ def benchmark(
     from .performance import benchmark as bench
 
     sim_dir = source.resolve()
-    counts = sorted(set(cpus or bench.DEFAULT_CPU_COUNTS))
     output = output or slurm.with_suffix(".benchmark.yaml")
     try:
-        allocation = bench.prepare_sweep(sim_dir, ExecutorConfig.from_yaml(slurm), counts, minutes)
+        config = ExecutorConfig.from_yaml(slurm)
+        node_cpus = getattr(config, "cpus_per_node", 1)
+        counts = sorted(set(cpus or bench.doublings(node_cpus)))
+        allocation = bench.prepare_sweep(sim_dir, config, counts, minutes)
         logger.info(
             f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
             f"(walltime {allocation.walltime})"

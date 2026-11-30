@@ -32,15 +32,6 @@ if TYPE_CHECKING:
 
     from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
 
-#: Cores per simulation swept by default: a 1-core baseline plus doublings.
-DEFAULT_CPU_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
-
-#: Strong-scaling rule of thumb: stop adding cores below 75% parallel efficiency.
-DEFAULT_EFFICIENCY = 0.75
-
-#: Wall time per trial; long enough to amortize mdrun start-up and load balancing.
-DEFAULT_MINUTES = 5.0
-
 #: Per-trial start-up/teardown and one-off worker start + grompp, in minutes.
 #: Estimates, padded so the sweep allocation is not killed before the last trial.
 TRIAL_OVERHEAD_MINUTES = 2
@@ -74,6 +65,12 @@ class Recommendation:
     efficiency: float
     sims_per_node: int
     node_cpus: int
+
+
+def doublings(limit: int) -> list[int]:
+    """Return 1, 2, 4, ... up to ``limit``, plus ``limit`` itself when it is no power of two."""
+    counts = [2**i for i in range(limit.bit_length()) if 2**i <= limit]
+    return counts if counts[-1] == limit else [*counts, limit]
 
 
 def parse_ns_per_day(log_text: str) -> float | None:
@@ -257,20 +254,23 @@ def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) ->
     )
 
 
+def pinned(cores: list[int], script: str) -> list[str]:
+    """Return the command that runs ``script`` with its threads confined to ``cores``."""
+    return ["taskset", "-c", ",".join(map(str, cores)), "bash", "-c", script]
+
+
 def _trial(trial_dir: str, cpus: int, script: str) -> Trial:
-    """Run one trial script on the worker, pinned to the node's first ``cpus`` cores.
+    """Run one trial script on the worker's node, pinned to its first ``cpus`` cores.
 
     Counts logical CPUs, so on nodes with SMT enabled a "CPU" is a hardware thread.
     """
     node = sorted(os.sched_getaffinity(0))
     if cpus > len(node):
         raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(node)}.")
-    os.sched_setaffinity(0, node[:cpus])
-    try:
-        with open(Path(trial_dir) / "mdrun.out", "w") as out:
-            subprocess.run(["bash", "-c", script], stdout=out, stderr=subprocess.STDOUT, check=True)
-    finally:
-        os.sched_setaffinity(0, node)
+    with open(Path(trial_dir) / "mdrun.out", "w") as out:
+        subprocess.run(
+            pinned(node[:cpus], script), stdout=out, stderr=subprocess.STDOUT, check=True
+        )
     log = Path(trial_dir) / "bench.log"
     return Trial(cpus, parse_ns_per_day(log.read_text()), len(node))
 
@@ -281,7 +281,10 @@ def _result_or_failure(future: "AppFuture", cpus: int, trial_dir: Path) -> Trial
     except Exception as exc:
         logger.warning(f"cpus={cpus}: trial failed ({exc!s:.200}); see {trial_dir}/mdrun.out")
         return Trial(cpus, None)
-    logger.info(f"cpus={cpus}: {trial.ns_per_day} ns/day")
+    if trial.ns_per_day is None:
+        logger.warning(f"cpus={cpus}: no performance line; see {trial_dir}/mdrun.out")
+    else:
+        logger.info(f"cpus={cpus}: {trial.ns_per_day:.2f} ns/day")
     return trial
 
 
