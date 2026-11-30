@@ -803,7 +803,7 @@ def apply_settings(
 def _benchmark_cpu(sim_dir, slurm, config, cpus, efficiency, minutes, output, dry_run):
     from .performance import benchmark as bench
 
-    counts = sorted(set(cpus or bench.DEFAULT_CPU_COUNTS))
+    counts = sorted(set(cpus or bench.doublings(config.cpus_per_node)))
     allocation = bench.prepare_sweep(sim_dir, config, counts, minutes)
     logger.info(
         f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
