@@ -835,25 +835,21 @@ def benchmark(
 
     """
     from .orchestration import ExecutorConfig
-    from .performance import benchmark as bench
+    from .performance import cpu_benchmark as bench
 
     sim_dir = source.resolve()
     output = output or slurm.with_suffix(".benchmark.yaml")
     try:
-        config = ExecutorConfig.from_yaml(slurm)
-        node_cpus = getattr(config, "cpus_per_node", 1)
-        counts = sorted(set(cpus or bench.doublings(node_cpus)))
-        allocation = bench.prepare_sweep(sim_dir, config, counts, minutes)
+        allocation, counts = bench.prepare_sweep(
+            sim_dir, ExecutorConfig.from_yaml(slurm), cpus, minutes
+        )
         logger.info(
             f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
             f"(walltime {allocation.walltime})"
         )
         if dry_run:
-            logger.info(
-                bench.trial_script(
-                    sim_dir / bench.TRIAL_ROOT, max(counts), allocation.gmx_binary, minutes
-                )
-            )
+            trial_dir = sim_dir / bench.TRIAL_ROOT / f"cpus{max(counts)}"
+            logger.info(bench.trial_script(trial_dir, max(counts), allocation.gmx_binary, minutes))
             return
         trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
         rec = bench.recommend(trials, efficiency)

@@ -10,7 +10,7 @@ slurm_config
     SLURM configuration models shared across all submission backends.
     ``BaseSlurmConfig`` provides 3-tier autodiscovery for account and partition.
     ``SlurmConfig`` is the submitit backend configuration.
-benchmark
+cpu_benchmark
     Single-node CPU scalability benchmark that writes a campaign SLURM config.
 """
 

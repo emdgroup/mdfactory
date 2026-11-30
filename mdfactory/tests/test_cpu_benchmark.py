@@ -1,6 +1,6 @@
 # ABOUTME: Tests for the single-node CPU scalability benchmark
 # ABOUTME: Covers log parsing, efficiency, recommendation, frozen config and the CLI
-"""Tests for mdfactory.performance.benchmark."""
+"""Tests for mdfactory.performance.cpu_benchmark."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import pytest
 
 from mdfactory.cli import benchmark
 from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
-from mdfactory.performance.benchmark import (
+from mdfactory.performance.cpu_benchmark import (
     BenchmarkError,
     Recommendation,
     Trial,
@@ -146,7 +146,8 @@ def test_production_length_comes_from_the_production_mdp(tmp_path):
 
 
 def test_sweep_runs_on_one_exclusive_node_sized_to_the_largest_count(tmp_path):
-    allocation = prepare_sweep(_equilibrated(tmp_path), _slurm_config(), [1, 2, 4, 8], 5.0)
+    allocation, counts = prepare_sweep(_equilibrated(tmp_path), _slurm_config(), [8, 1, 4, 2], 5.0)
+    assert counts == [1, 2, 4, 8]
     assert (allocation.nodes, allocation.cpus_per_node, allocation.exclusive) == (1, 8, True)
     assert (allocation.max_workers_per_node, allocation.max_blocks) == (1, 1)
     assert allocation.walltime == "00:38:00"
@@ -184,7 +185,7 @@ def test_trial_pins_mdrun_to_the_first_cores_and_reads_its_log(tmp_path, monkeyp
         calls.append(command)
         (tmp_path / "bench.log").write_text(MDRUN_LOG_TAIL)
 
-    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.run", run)
+    monkeypatch.setattr("mdfactory.performance.cpu_benchmark.subprocess.run", run)
 
     assert _trial(str(tmp_path), 2, "gmx mdrun") == Trial(2, 57.6, 4)
     assert calls == [["taskset", "-c", "0,1", "bash", "-c", "gmx mdrun"]]
@@ -219,3 +220,15 @@ def test_cli_rejects_an_unequilibrated_system(tmp_path):
 )
 def test_default_sweep_doubles_up_to_the_configured_node_size(limit, expected):
     assert doublings(limit) == expected
+
+
+def test_default_sweep_fits_the_configured_node(tmp_path):
+    _, counts = prepare_sweep(_equilibrated(tmp_path), _slurm_config(cpus_per_node=48), None, 5.0)
+    assert counts == [1, 2, 4, 8, 16, 32, 48]
+
+
+def test_cli_rejects_a_local_config_with_a_clear_error(tmp_path):
+    slurm = tmp_path / "local.yaml"
+    slurm.write_text("provider: local\n")
+    with pytest.raises(SystemExit):
+        benchmark(_equilibrated(tmp_path), slurm)

@@ -193,13 +193,21 @@ def production_ns(sim_dir: Path) -> float | None:
     return int(nsteps) * float(dt) / 1000.0
 
 
-def prepare_sweep(
-    sim_dir: Path, config: "ExecutorConfig", cpu_counts: list[int], minutes: float
-) -> "SlurmExecutorConfig":
-    """Validate the inputs and return the single exclusive node the sweep runs in.
+def sweep_walltime(trials: int, minutes: float) -> str:
+    """Return a SLURM walltime that covers ``trials`` sequential ``minutes`` trials."""
+    total = math.ceil(trials * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
+    return f"{total // 60:02d}:{total % 60:02d}:00"
 
-    The allocation runs one worker so trials execute one after another, sized
-    to the largest count, with a walltime that covers every trial.
+
+def prepare_sweep(
+    sim_dir: Path, config: "ExecutorConfig", cpu_counts: list[int] | None, minutes: float
+) -> tuple["SlurmExecutorConfig", list[int]]:
+    """Validate the inputs and return the sweep's node and the counts it measures.
+
+    Without ``cpu_counts`` the sweep doubles up to the config's ``cpus_per_node``,
+    so it always fits the node the campaign runs on. The node is exclusive and
+    sized to the largest count; one worker runs the trials one after another,
+    with a walltime that covers them all.
     """
     from mdfactory.orchestration.config import SlurmExecutorConfig
     from mdfactory.orchestration.stages import STAGE_BY_NAME
@@ -209,7 +217,8 @@ def prepare_sweep(
     production = config.get_stage_config("Production")
     if production.gres and "gpu" in production.gres.lower():
         raise BenchmarkError("The CPU benchmark needs a config without GPU gres.")
-    if not cpu_counts or min(cpu_counts) < 1:
+    counts = sorted(set(cpu_counts or doublings(config.cpus_per_node)))
+    if min(counts) < 1:
         raise BenchmarkError("CPU counts must be positive integers.")
     if minutes <= 0:
         raise BenchmarkError("Trial minutes must be positive.")
@@ -223,21 +232,21 @@ def prepare_sweep(
             f"Run: mdfactory simulate {sim_dir} --stages EM NVT NPT"
         )
 
-    total = math.ceil(len(cpu_counts) * (minutes + TRIAL_OVERHEAD_MINUTES) + SETUP_MINUTES)
-    return config.model_copy(
+    allocation = config.model_copy(
         update={
             "nodes": 1,
-            "cpus_per_node": max(cpu_counts),
+            "cpus_per_node": max(counts),
             "exclusive": True,
             "max_workers_per_node": 1,
             "max_blocks": 1,
             "retries": 0,
             "cpu_affinity": "none",
-            "walltime": f"{total // 60:02d}:{total % 60:02d}:00",
+            "walltime": sweep_walltime(len(counts), minutes),
             "gmx_binary": production.gmx_binary,
             "stage_overrides": {},
         }
     )
+    return allocation, counts
 
 
 def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) -> str:
