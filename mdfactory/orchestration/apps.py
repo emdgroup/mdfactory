@@ -4,6 +4,11 @@
 
 from __future__ import annotations
 
+#: Set by a benchmark-written GPU campaign config to the number of workers
+#: sharing each allocated GPU. The mdrun script combines it with
+#: ``PARSL_WORKER_RANK`` to pick one of Slurm's allocated devices.
+GPU_SHARING_ENV = "MDF_GPU_SHARING"
+
 # ---------------------------------------------------------------------------
 # Layer 1: Single-responsibility decision resolvers
 # ---------------------------------------------------------------------------
@@ -237,6 +242,30 @@ def _build_env_preamble(work_dir: str, nthr_expr: str) -> str:
     """
     return "\n".join(
         ["set -euo pipefail", f"cd {work_dir}", f"NTHR={nthr_expr}", "export OMP_NUM_THREADS=$NTHR"]
+    )
+
+
+def _gpu_visibility_script() -> str:
+    """Return the runtime GPU selection for benchmark-packed workers.
+
+    Parsl's accelerator mapping counts physical GPUs, not the job's Slurm
+    allocation. A benchmark-written config sets ``GPU_SHARING_ENV`` and leaves
+    ``CUDA_VISIBLE_DEVICES`` to Slurm; each worker then picks its GPU from that
+    list by ``PARSL_WORKER_RANK``.
+    """
+    rank_line = (
+        '    export CUDA_VISIBLE_DEVICES="${mdf_gpus['
+        '$(( ${PARSL_WORKER_RANK:-0} / @SHARING@ % ${#mdf_gpus[@]} ))]}"'
+    ).replace("@SHARING@", GPU_SHARING_ENV)
+    return "\n".join(
+        [
+            f'if [ -n "${{{GPU_SHARING_ENV}:-}}" ] && [ -n "${{CUDA_VISIBLE_DEVICES:-}}" ]; then',
+            "  IFS=',' read -ra mdf_gpus <<< \"${CUDA_VISIBLE_DEVICES}\"",
+            '  if [ "${#mdf_gpus[@]}" -gt 1 ]; then',
+            rank_line,
+            "  fi",
+            "fi",
+        ]
     )
 
 
@@ -608,8 +637,9 @@ def _build_mdrun_script(
     All conditional logic is resolved in Python before any bash is generated.
     The resulting script contains no if-clauses in the command section; only
     variable assignments and a single unconditional ``mdrun`` command.  The
-    only permitted runtime branch is the binary-detection preamble emitted
-    when ``gmx_binary="auto"``.
+    only permitted runtime branches are the binary-detection preamble emitted
+    when ``gmx_binary="auto"`` and the GPU visibility selection for
+    benchmark-packed workers.
 
     Output validation is spec-driven via ``gro_out`` / ``traj_files``:
     no hardcoded ``deffnm`` string comparisons are needed.
@@ -671,6 +701,8 @@ def _build_mdrun_script(
     sections = [_build_env_preamble(work_dir, nthr_expr)]
     if gmx_binary == "auto":
         sections.append(_build_binary_detection_preamble(has_gpu))
+    if has_gpu:
+        sections.append(_gpu_visibility_script())
     sections.append(
         f'echo "GROMACS mdrun: Starting {deffnm} with $NTHR threads (using {binary}){cpt_msg}" >&2'
     )

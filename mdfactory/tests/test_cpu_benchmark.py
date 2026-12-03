@@ -33,7 +33,7 @@ Performance:       57.600        0.417
 Finished mdrun on rank 0
 """
 
-# ns/day measured on a 128-CPU node: efficiency 1.0, 0.95, 0.85, 0.7
+# Synthetic scaling data: efficiency 1.0, 0.95, 0.85, 0.7.
 SCALING = [(1, 10.0), (2, 19.0), (4, 34.0), (8, 56.0)]
 
 SLURM_YAML = """\
@@ -48,7 +48,7 @@ stage_overrides:
 """
 
 
-def _trials(points=SCALING, node_cpus=128):
+def _trials(points=SCALING, node_cpus=64):
     return [Trial(cpus, ns, node_cpus) for cpus, ns in points]
 
 
@@ -69,7 +69,7 @@ def test_efficiency_is_relative_to_the_smallest_successful_count():
 
 def test_recommendation_is_the_highest_count_at_or_above_the_threshold():
     rec = recommend(_trials(), 0.75)
-    assert (rec.cpus, rec.sims_per_node, rec.node_cpus) == (4, 32, 128)
+    assert (rec.cpus, rec.sims_per_node, rec.node_cpus) == (4, 16, 64)
     assert rec.efficiency == pytest.approx(0.85)
 
 
@@ -88,10 +88,10 @@ def test_threshold_outside_unit_interval_is_rejected():
 
 
 def test_packed_campaign_uses_exclusive_nodes_with_one_pinned_worker_per_simulation():
-    rec = Recommendation(cpus=8, ns_per_day=56.0, efficiency=0.7, sims_per_node=16, node_cpus=128)
+    rec = Recommendation(cpus=8, ns_per_day=56.0, efficiency=0.7, sims_per_node=8, node_cpus=64)
     assert campaign_fields(rec) == {
-        "cpus_per_node": 128,
-        "max_workers_per_node": 16,
+        "cpus_per_node": 64,
+        "max_workers_per_node": 8,
         "cpu_affinity": "block",
         "exclusive": True,
     }
@@ -106,7 +106,7 @@ def test_report_lists_every_trial_and_the_recommendation():
     trials = _trials([*SCALING, (16, None)])
     report = format_report(trials, recommend(trials, 0.75), production_ns=100.0)
     assert "failed" in report
-    assert "Recommended: 4 CPUs per simulation (85% efficiency), 32 simulation(s)" in report
+    assert "Recommended: 4 CPUs per simulation (85% efficiency), 16 simulation(s)" in report
     assert "~70.6 h per simulation" in report
 
 
@@ -120,17 +120,27 @@ def test_frozen_config_keeps_user_fields_and_loads_as_executor_config(tmp_path):
     config = ExecutorConfig.from_yaml(out)
     assert slurm.read_text() == SLURM_YAML
     assert (config.account, config.walltime) == ("chem", "24:00:00")
-    assert (config.cpus_per_node, config.max_workers_per_node) == (128, 32)
+    assert (config.cpus_per_node, config.max_workers_per_node) == (64, 16)
     assert config.cpu_affinity == "block"
-    assert config.stage_overrides == {}
+    assert config.stage_overrides == {"EM": {"cpus_per_node": 64}}
 
 
-def test_sweep_runs_on_one_exclusive_node_sized_to_the_largest_count(tmp_path):
-    allocation, counts = prepare_sweep(_equilibrated(tmp_path), _slurm_config(), [8, 1, 4, 2], 5.0)
+def test_sweep_runs_on_one_exclusive_node_sized_to_the_configured_node(tmp_path):
+    allocation, counts = prepare_sweep(
+        _equilibrated(tmp_path), _slurm_config(cpus_per_node=8), [8, 1, 4, 2], 5.0
+    )
     assert counts == [1, 2, 4, 8]
     assert (allocation.nodes, allocation.cpus_per_node, allocation.exclusive) == (1, 8, True)
     assert (allocation.max_workers_per_node, allocation.max_blocks) == (1, 1)
     assert allocation.walltime == "00:38:00"
+
+
+def test_an_explicit_sweep_does_not_shrink_the_campaign_node(tmp_path):
+    allocation, counts = prepare_sweep(
+        _equilibrated(tmp_path), _slurm_config(cpus_per_node=64), [1, 2, 4, 8], 5.0
+    )
+    assert counts == [1, 2, 4, 8]
+    assert allocation.cpus_per_node == 64
 
 
 def test_sweep_requires_an_equilibrated_system(tmp_path):
@@ -171,14 +181,28 @@ def test_trial_pins_mdrun_to_the_first_cores_and_reads_its_log(tmp_path, monkeyp
 
     monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.Popen", Process)
 
-    assert _trial(str(tmp_path), 2, "gmx mdrun") == Trial(2, 57.6, 4)
+    assert _trial(str(tmp_path), 2, "gmx mdrun", 4) == Trial(2, 57.6, 4)
     assert calls == [["taskset", "-c", "0,1", "bash", "-c", "gmx mdrun"]]
+
+
+def test_trial_reports_the_configured_node_size_not_an_exclusive_affinity(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(64)), raising=False)
+
+    class Process:
+        def __init__(self, command, stdout, stderr):
+            (tmp_path / "bench.log").write_text(MDRUN_LOG_TAIL)
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr("mdfactory.performance.benchmark.subprocess.Popen", Process)
+    assert _trial(str(tmp_path), 8, "gmx mdrun", 8) == Trial(8, 57.6, 8)
 
 
 def test_trial_larger_than_the_node_is_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
     with pytest.raises(BenchmarkError):
-        _trial(str(tmp_path), 4, "true")
+        _trial(str(tmp_path), 4, "true", 4)
 
 
 def test_dry_run_writes_nothing(tmp_path):
@@ -237,7 +261,7 @@ def test_sweep_waits_for_each_trial_before_starting_the_next(tmp_path, monkeypat
             return Trial(self.cpus, 10.0, 8)
 
     def app(fn):
-        def submit(trial_dir, cpus, script):
+        def submit(trial_dir, cpus, script, node_cpus):
             events.append(("submit", cpus))
             return Future(cpus)
 

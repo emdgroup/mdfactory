@@ -205,23 +205,35 @@ def write_campaign_config(
     The input file is never modified. ``fields`` replace their top-level
     counterparts, and ``extra_init`` runs before the user's own
     ``environment.extra_init``. A config without an ``environment`` section
-    keeps using the global environment. Per-stage ``cpus_per_node`` overrides
-    are dropped because they would replace the benchmarked core count.
+    keeps using the global environment. The Production ``cpus_per_node``
+    override is replaced by the benchmarked count. Other stages keep their
+    per-worker CPU count, scaled to the campaign's worker count.
     """
     if output.resolve() == slurm_yaml.resolve():
         raise BenchmarkError(f"Refusing to overwrite the input config {slurm_yaml}.")
     data = yaml.safe_load(slurm_yaml.read_text()) or {}
+    original_workers = data.get("max_workers_per_node", 1) or 1
+    new_workers = fields.get("max_workers_per_node", original_workers) or 1
+    overrides = data.pop("stage_overrides", {})
     data.update(fields)
     if extra_init:
-        environment = data.setdefault("environment", _global_environment())
+        if "environment" not in data:
+            data["environment"] = _global_environment()
+        environment = data["environment"]
         user_init = environment.get("extra_init", "")
         environment["extra_init"] = f"{extra_init}; {user_init}" if user_init else extra_init
-    overrides = {
-        stage: {k: v for k, v in values.items() if k != "cpus_per_node"}
-        for stage, values in data.pop("stage_overrides", {}).items()
-    }
-    if any(overrides.values()):
-        data["stage_overrides"] = {stage: values for stage, values in overrides.items() if values}
+    kept = {}
+    for stage, values in overrides.items():
+        stage_values = dict(values)
+        if stage == "Production":
+            stage_values.pop("cpus_per_node", None)
+        elif "cpus_per_node" in stage_values:
+            per_worker = (stage_values["cpus_per_node"] or 0) // original_workers
+            stage_values["cpus_per_node"] = per_worker * new_workers
+        if stage_values:
+            kept[stage] = stage_values
+    if kept:
+        data["stage_overrides"] = kept
 
     from mdfactory.orchestration.config import SlurmExecutorConfig
 

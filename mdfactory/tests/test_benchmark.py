@@ -172,14 +172,41 @@ def test_campaign_config_never_overwrites_the_input(tmp_path):
         write_campaign_config(slurm, {}, slurm, "")
 
 
-def test_campaign_config_keeps_non_cpu_stage_overrides(tmp_path):
+def test_campaign_config_keeps_non_production_stage_overrides(tmp_path):
     overrides = {"EM": {"cpus_per_node": 4, "gmx_binary": "gmx"}, "NVT": {"cpus_per_node": 2}}
     slurm = _write(tmp_path / "in.yaml", _slurm(stage_overrides=overrides))
     out = write_campaign_config(slurm, {"cpus_per_node": 16}, tmp_path / "out.yaml", "# h\n")
 
     config = ExecutorConfig.from_yaml(out)
-    assert config.stage_overrides == {"EM": {"gmx_binary": "gmx"}}
+    assert config.stage_overrides == overrides
     assert out.read_text().startswith("# h\n")
+
+
+def test_non_production_cpu_overrides_keep_their_per_worker_count(tmp_path):
+    from mdfactory.orchestration.stages import _extract_resource_hints
+
+    overrides = {"EM": {"cpus_per_node": 4}}
+    slurm = _write(tmp_path / "in.yaml", _slurm(stage_overrides=overrides))
+    out = write_campaign_config(
+        slurm,
+        {"cpus_per_node": 32, "max_workers_per_node": 16},
+        tmp_path / "out.yaml",
+        "",
+    )
+
+    config = ExecutorConfig.from_yaml(out)
+    assert config.stage_overrides == {"EM": {"cpus_per_node": 64}}
+    assert _extract_resource_hints(config.get_stage_config("EM")).ntasks == 4
+
+
+def test_production_cpu_override_is_replaced_by_the_benchmarked_count(tmp_path):
+    overrides = {"Production": {"cpus_per_node": 4, "gres": "gpu:1"}}
+    slurm = _write(tmp_path / "in.yaml", _slurm(gres="gpu:4", stage_overrides=overrides))
+    out = write_campaign_config(
+        slurm, {"cpus_per_node": 32, "gres": "gpu:1"}, tmp_path / "out.yaml", ""
+    )
+
+    assert ExecutorConfig.from_yaml(out).stage_overrides == {"Production": {"gres": "gpu:1"}}
 
 
 def test_campaign_init_runs_before_the_users_own_init(tmp_path):
@@ -200,6 +227,18 @@ def test_campaign_init_keeps_the_global_environment_a_config_relied_on(tmp_path,
     environment = ExecutorConfig.from_yaml(out).environment
     assert environment.modules == ["gromacs/2026"]
     assert environment.extra_init == "start-mps; source /opt/gmx.sh"
+
+
+def test_an_explicit_environment_does_not_load_the_global_one(tmp_path, monkeypatch):
+    def fail():
+        raise ValueError("global environment must not be read")
+
+    monkeypatch.setattr("mdfactory.performance.benchmark._global_environment", fail)
+    env = {"modules": ["gromacs/2026"], "extra_init": "source /opt/gmx.sh"}
+    slurm = _write(tmp_path / "in.yaml", _slurm(environment=env))
+    out = write_campaign_config(slurm, {}, tmp_path / "out.yaml", "", extra_init="start-mps")
+
+    assert ExecutorConfig.from_yaml(out).environment.extra_init == "start-mps; source /opt/gmx.sh"
 
 
 def test_a_config_without_campaign_init_keeps_using_the_global_environment(tmp_path):

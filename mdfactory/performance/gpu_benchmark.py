@@ -136,27 +136,42 @@ def copy_script(copy_dir: Path, cpus: int, gmx_binary: str, minutes: float, mps:
     return f"{MPS_ENV}\n{script}" if mps else script
 
 
-def campaign_init() -> str:
-    """Return the worker-init line that starts MPS once per campaign job, or fails the job.
+def campaign_init(sims: int) -> str:
+    """Return the worker-init line that maps workers to GPUs and starts MPS if sharing.
 
-    The export stays in the worker environment, so every mdrun the job starts
-    finds the daemon.
+    ``GPU_SHARING_ENV`` tells every mdrun how many workers share each allocated
+    GPU, so each worker can pick one of Slurm's devices at runtime. With more
+    than one simulation per GPU, the same line starts MPS once per worker and
+    fails the job if it cannot start.
     """
-    return f"{MPS_ENV}; {MPS_START} || {{ echo 'ERROR: CUDA MPS could not start' >&2; exit 1; }}"
+    from mdfactory.orchestration.apps import GPU_SHARING_ENV
+
+    exports = f"export {GPU_SHARING_ENV}={sims}"
+    if sims == 1:
+        return exports
+    return (
+        f"{exports}; {MPS_ENV}; {MPS_START} || "
+        "{ echo 'ERROR: CUDA MPS could not start' >&2; exit 1; }"
+    )
 
 
 def _mps(command: str, check: bool) -> None:
     subprocess.run(["bash", "-c", f"{MPS_ENV}; {command}"], check=check)
 
 
-def _gpu_trial(trial_dir: str, sims: int, minutes: float, gmx_binary: str) -> GpuTrial:
+def _gpu_trial(trial_dir: str, sims: int, minutes: float, gmx_binary: str, cpus: int) -> GpuTrial:
     """Run ``sims`` copies of the production mdrun at once on the worker's GPU.
 
-    A copy without a performance line fails the trial: an average over the
-    surviving copies would overstate what the GPU sustains.
+    ``cpus`` is the GPU's share of the job's CPUs; an exclusive allocation can
+    expose more, but the copies only use that share. A copy without a
+    performance line fails the trial: an average over the surviving copies
+    would overstate what the GPU sustains.
     """
     root = Path(trial_dir)
-    slices = core_slices(sorted(os.sched_getaffinity(0)), sims)
+    available = sorted(os.sched_getaffinity(0))
+    if len(available) < cpus:
+        raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(available)}.")
+    slices = core_slices(available[:cpus], sims)
     runs = []
     for i, cores in enumerate(slices):
         copy_dir = root / f"copy{i}"
@@ -217,14 +232,16 @@ def recommend(trials: list[GpuTrial], min_speed: float, gpus_per_job: int) -> Sh
 def campaign_fields(rec: Sharing) -> dict[str, object]:
     """Return the SLURM config fields that run the campaign as benchmarked.
 
-    ``available_accelerators`` counts workers: Parsl spreads that many over the
-    job's GPUs, so each GPU gets ``rec.sims`` of them, each with its CPU slice.
+    ``available_accelerators`` stays 0 so Parsl leaves Slurm's allocated devices
+    alone; the mdrun script picks one of them per worker from the sharing
+    exported by :func:`campaign_init`. Each GPU gets ``rec.sims`` workers, each
+    with its CPU slice.
     """
     workers = rec.sims * rec.gpus_per_job
     return {
         "cpus_per_node": rec.cpus_per_sim * workers,
         "max_workers_per_node": workers,
-        "available_accelerators": workers,
+        "available_accelerators": 0,
         "cpu_affinity": "block",
     }
 
@@ -259,14 +276,21 @@ def format_report(trials: list[GpuTrial], rec: Sharing, production_ns: float | N
 
 
 def freeze_config(slurm_yaml: Path, rec: Sharing, output: Path, sim_dir: Path) -> Path:
-    """Write ``slurm_yaml`` with the recommended GPU sharing to ``output``."""
+    """Write ``slurm_yaml`` with the recommended GPU sharing to ``output``.
+
+    The measured Production ``gres`` becomes the top-level allocation, because
+    Slurm cannot vary GPUs per stage.
+    """
+    from mdfactory.orchestration.config import ExecutorConfig
+
+    production_gres = ExecutorConfig.from_yaml(slurm_yaml).get_stage_config("Production").gres
+    fields = {**campaign_fields(rec), "gres": production_gres}
     header = (
         f"# Written by mdfactory benchmark on {date.today()} from {sim_dir}\n"
         f"# {rec.sims} simulation(s) per GPU: {rec.per_sim_ns:.2f} ns/day each, "
         f"{rec.aggregate:.1f} ns/day per GPU\n"
     )
-    init = campaign_init() if rec.sims > 1 else ""
-    return write_campaign_config(slurm_yaml, campaign_fields(rec), output, header, init)
+    return write_campaign_config(slurm_yaml, fields, output, header, campaign_init(rec.sims))
 
 
 def prepare_sweep(
@@ -318,7 +342,9 @@ def run_sweep(
         for n in sims:
             trial_dir = root / f"sims{n}"
             trial_dir.mkdir()
-            future = run_trial(str(trial_dir), n, minutes, allocation.gmx_binary)
+            future = run_trial(
+                str(trial_dir), n, minutes, allocation.gmx_binary, allocation.cpus_per_node
+            )
             trials.append(_await_trial(future, n, trial_dir))
             if trials[-1].aggregate is None:
                 logger.warning("Stopping the sweep: a trial failed.")

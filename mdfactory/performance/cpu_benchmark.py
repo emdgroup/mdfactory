@@ -156,14 +156,15 @@ def prepare_sweep(
 
     Without ``cpu_counts`` the sweep doubles up to the config's ``cpus_per_node``,
     so it always fits the node the campaign runs on. The node is exclusive and
-    sized to the largest count.
+    sized to the configured node or the largest swept count, whichever is larger.
     """
     counts = sorted(set(cpu_counts or doublings(getattr(config, "cpus_per_node", 1))))
     check_inputs(sim_dir, config, counts, minutes)
     if is_gpu_config(config):
         raise BenchmarkError("The CPU benchmark needs a config without GPU gres.")
+    node_cpus = max(*counts, getattr(config, "cpus_per_node", 1))
     allocation = sweep_allocation(
-        config, len(counts), minutes, cpus_per_node=max(counts), exclusive=True
+        config, len(counts), minutes, cpus_per_node=node_cpus, exclusive=True
     )
     return allocation, counts
 
@@ -182,13 +183,17 @@ def trial_script(trial_dir: Path, cpus: int, gmx_binary: str, minutes: float) ->
     )
 
 
-def _trial(trial_dir: str, cpus: int, script: str) -> Trial:
-    """Run one trial on the worker's node, pinned to its first ``cpus`` cores."""
+def _trial(trial_dir: str, cpus: int, script: str, node_cpus: int) -> Trial:
+    """Run one trial on the worker's node, pinned to its first ``cpus`` cores.
+
+    ``node_cpus`` is the campaign's configured node size; the worker's affinity
+    can be larger under an exclusive allocation.
+    """
     node = sorted(os.sched_getaffinity(0))
     if cpus > len(node):
         raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(node)}.")
     [ns_per_day] = run_pinned([(Path(trial_dir), script, node[:cpus])])
-    return Trial(cpus, ns_per_day, len(node))
+    return Trial(cpus, ns_per_day, min(node_cpus, len(node)))
 
 
 def _result_or_failure(future: "AppFuture", cpus: int, trial_dir: Path) -> Trial:
@@ -225,7 +230,10 @@ def run_sweep(
             # One at a time: every trial is pinned from the node's first core, so
             # running them together would make each core count contend with the others.
             future = run_trial(
-                str(trial_dir), n, trial_script(trial_dir, n, allocation.gmx_binary, minutes)
+                str(trial_dir),
+                n,
+                trial_script(trial_dir, n, allocation.gmx_binary, minutes),
+                allocation.cpus_per_node,
             )
             trials.append(_result_or_failure(future, n, trial_dir))
         return trials

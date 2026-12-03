@@ -187,7 +187,7 @@ def test_shared_trial_starts_mps_pins_every_copy_and_stops_mps(tmp_path, monkeyp
     trial_dir = tmp_path / "sims2"
     trial_dir.mkdir()
 
-    assert _gpu_trial(str(trial_dir), 2, 5.0, "gmx") == GpuTrial(2, 47.0, 4)
+    assert _gpu_trial(str(trial_dir), 2, 5.0, "gmx", 8) == GpuTrial(2, 47.0, 4)
     assert MPS_START in commands[0]
     assert commands[1][:3] == ["taskset", "-c", "0,1,2,3"]
     assert commands[2][:3] == ["taskset", "-c", "4,5,6,7"]
@@ -195,11 +195,18 @@ def test_shared_trial_starts_mps_pins_every_copy_and_stops_mps(tmp_path, monkeyp
     assert (trial_dir / "copy1" / "bench.tpr").readlink() == tmp_path / "bench.tpr"
 
 
+def test_an_exclusive_worker_only_uses_the_gpus_cpu_share(tmp_path, monkeypatch):
+    _fake_node(monkeypatch, cores=64, write_logs=4)
+    (tmp_path / "sims4").mkdir()
+
+    assert _gpu_trial(str(tmp_path / "sims4"), 4, 5.0, "gmx", 8) == GpuTrial(4, 47.0, 2)
+
+
 def test_a_single_copy_runs_without_mps(tmp_path, monkeypatch):
     commands = _fake_node(monkeypatch, cores=4, write_logs=1)
     (tmp_path / "sims1").mkdir()
 
-    assert _gpu_trial(str(tmp_path / "sims1"), 1, 5.0, "gmx").per_sim_ns == 47.0
+    assert _gpu_trial(str(tmp_path / "sims1"), 1, 5.0, "gmx", 4).per_sim_ns == 47.0
     assert all(isinstance(c, list) for c in commands)
 
 
@@ -207,7 +214,7 @@ def test_a_copy_without_throughput_fails_the_trial(tmp_path, monkeypatch):
     _fake_node(monkeypatch, cores=8, write_logs=1)
     (tmp_path / "sims2").mkdir()
 
-    assert _gpu_trial(str(tmp_path / "sims2"), 2, 5.0, "gmx").per_sim_ns is None
+    assert _gpu_trial(str(tmp_path / "sims2"), 2, 5.0, "gmx", 8).per_sim_ns is None
 
 
 def test_a_trial_fails_when_mps_cannot_start(tmp_path, monkeypatch):
@@ -219,7 +226,7 @@ def test_a_trial_fails_when_mps_cannot_start(tmp_path, monkeypatch):
     monkeypatch.setattr("mdfactory.performance.gpu_benchmark.subprocess.run", run)
     (tmp_path / "sims2").mkdir()
     with pytest.raises(BenchmarkError, match="MPS"):
-        _gpu_trial(str(tmp_path / "sims2"), 2, 5.0, "gmx")
+        _gpu_trial(str(tmp_path / "sims2"), 2, 5.0, "gmx", 4)
 
 
 def test_recommendation_maximises_gpu_throughput_among_fast_enough_sharing():
@@ -251,21 +258,28 @@ def test_report_names_the_sharing_its_speedup_and_production_time():
     assert "4 GPUs per job: 16 simulations" in report
 
 
-def test_campaign_spreads_workers_evenly_over_the_jobs_gpus():
+def test_campaign_leaves_gpu_assignment_to_slurm():
     rec = Sharing(sims=4, per_sim_ns=40.0, speed=0.8, cpus_per_sim=2, gpus_per_job=4)
     assert campaign_fields(rec) == {
         "cpus_per_node": 32,
         "max_workers_per_node": 16,
-        "available_accelerators": 16,
+        "available_accelerators": 0,
         "cpu_affinity": "block",
     }
 
 
-def test_campaign_mps_failure_fails_the_job_instead_of_silently_time_slicing():
-    init = campaign_init()
+def test_campaign_exports_the_sharing_for_runtime_gpu_selection():
+    init = campaign_init(4)
+    assert "MDF_GPU_SHARING=4" in init
     assert MPS_START in init
     assert "exit 1" in init
     assert "CUDA_MPS_PIPE_DIRECTORY" in init
+
+
+def test_an_unshared_campaign_still_selects_its_gpu_without_mps():
+    init = campaign_init(1)
+    assert "MDF_GPU_SHARING=1" in init
+    assert MPS_START not in init
 
 
 def test_frozen_config_keeps_the_users_job_and_environment(tmp_path):
@@ -277,10 +291,43 @@ def test_frozen_config_keeps_the_users_job_and_environment(tmp_path):
     assert slurm.read_text() == GPU_YAML
     assert (config.gres, config.walltime, config.exclusive) == ("gpu:4", "24:00:00", False)
     assert (config.cpus_per_node, config.max_workers_per_node) == (32, 16)
-    assert config.available_accelerators == 16
+    assert config.available_accelerators == 0
     assert config.environment.modules == ["gromacs/2026"]
     assert config.environment.extra_init.endswith("; source /opt/gmx.sh")
-    assert config.stage_overrides == {}
+    assert config.stage_overrides == {"EM": {"cpus_per_node": 64}}
+
+
+def test_frozen_config_allocates_the_benchmarked_production_gres(tmp_path):
+    slurm = _config(
+        tmp_path,
+        """provider: slurm
+account: chem
+partition: gpu
+walltime: 24h
+cpus_per_node: 8
+stage_overrides:
+  Production:
+    gres: gpu:1
+""",
+    )
+    rec = Sharing(sims=2, per_sim_ns=40.0, speed=0.8, cpus_per_sim=4, gpus_per_job=1)
+    out = freeze_config(slurm, rec, tmp_path / "gpu.benchmark.yaml", tmp_path)
+
+    data = yaml.safe_load(out.read_text())
+    assert data["gres"] == "gpu:1"
+    assert data["stage_overrides"] == {"Production": {"gres": "gpu:1"}}
+
+
+def test_gpu_mdrun_selects_one_of_the_slurm_allocated_devices():
+    from mdfactory.orchestration.apps import _build_mdrun_script
+
+    script = _build_mdrun_script("prod", "/sim", gmx_binary="gmx")
+    assert "MDF_GPU_SHARING" in script
+    assert "PARSL_WORKER_RANK" in script
+    assert "CUDA_VISIBLE_DEVICES" in script
+
+    cpu_script = _build_mdrun_script("prod", "/sim", disable_gpu=True, gmx_binary="gmx")
+    assert "MDF_GPU_SHARING" not in cpu_script
 
 
 def test_an_unshared_gpu_needs_no_mps_in_the_campaign(tmp_path):
