@@ -12,6 +12,7 @@ from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
 from mdfactory.orchestration.environment import EnvironmentConfig
 from mdfactory.performance.benchmark import (
     BenchmarkError,
+    build_tpr,
     check_inputs,
     is_gpu_config,
     mdrun_time_box,
@@ -138,6 +139,31 @@ def test_inputs_need_a_slurm_config(tmp_path):
 
 def test_production_length_comes_from_the_production_mdp(tmp_path):
     assert production_ns(_equilibrated(tmp_path)) == 100.0
+
+
+def test_tpr_build_passes_an_empty_dependency_list_to_parsl(tmp_path, monkeypatch):
+    captured = {}
+
+    class Done:
+        def result(self):
+            return None
+
+    def app():
+        def run(**kwargs):
+            captured.update(kwargs)
+            return Done()
+
+        return run
+
+    monkeypatch.setattr("mdfactory.orchestration.apps.get_grompp_app", app)
+    sim = tmp_path / "sim"
+    sim.mkdir()
+    _equilibrated(sim)
+    root = sim / ".benchmark"
+    root.mkdir()
+    build_tpr(sim, root)
+
+    assert captured["inputs"] == []
 
 
 def test_campaign_config_never_overwrites_the_input(tmp_path):

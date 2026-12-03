@@ -157,6 +157,7 @@ def build_tpr(sim_dir: Path, root: Path) -> None:
         index_file=stage_index_file(sim_dir),
         stdout=str(log),
         stderr=str(log),
+        inputs=[],
     )
     try:
         grompp.result()
