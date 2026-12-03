@@ -20,7 +20,8 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
+from ruamel.yaml import YAML
+from ruamel.yaml.scalarstring import FoldedScalarString, ScalarString
 
 if TYPE_CHECKING:
     from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
@@ -193,6 +194,26 @@ def run_pinned(runs: list[tuple[Path, str, list[int]]]) -> list[float | None]:
     return [read_ns_per_day(trial_dir / "bench.log") for trial_dir, _, _ in runs]
 
 
+def _round_trip_yaml() -> YAML:
+    """Return a YAML reader/writer that keeps quotes, block styles and comments."""
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 4096
+    return yaml
+
+
+def _prepend_init(prefix: str, user_init: object) -> object:
+    """Prepend ``prefix`` to the user's init, keeping its scalar style and line breaks."""
+    text = f"{prefix}; {user_init}"
+    if not isinstance(user_init, ScalarString):
+        return text
+    result = type(user_init)(text)
+    if isinstance(user_init, FoldedScalarString):
+        offset = len(prefix) + 2
+        result.fold_pos = [position + offset for position in user_init.fold_pos]
+    return result
+
+
 def write_campaign_config(
     slurm_yaml: Path,
     fields: dict[str, object],
@@ -211,17 +232,20 @@ def write_campaign_config(
     """
     if output.resolve() == slurm_yaml.resolve():
         raise BenchmarkError(f"Refusing to overwrite the input config {slurm_yaml}.")
-    data = yaml.safe_load(slurm_yaml.read_text()) or {}
+    yaml = _round_trip_yaml()
+    data = yaml.load(slurm_yaml.read_text()) or {}
     original_workers = data.get("max_workers_per_node", 1) or 1
     new_workers = fields.get("max_workers_per_node", original_workers) or 1
-    overrides = data.pop("stage_overrides", {})
+    overrides = data.get("stage_overrides", {})
     data.update(fields)
     if extra_init:
         if "environment" not in data:
             data["environment"] = _global_environment()
         environment = data["environment"]
         user_init = environment.get("extra_init", "")
-        environment["extra_init"] = f"{extra_init}; {user_init}" if user_init else extra_init
+        environment["extra_init"] = (
+            _prepend_init(extra_init, user_init) if user_init else extra_init
+        )
     kept = {}
     for stage, values in overrides.items():
         stage_values = dict(values)
@@ -234,11 +258,15 @@ def write_campaign_config(
             kept[stage] = stage_values
     if kept:
         data["stage_overrides"] = kept
+    elif "stage_overrides" in data:
+        del data["stage_overrides"]
 
     from mdfactory.orchestration.config import SlurmExecutorConfig
 
     SlurmExecutorConfig.model_validate(data)
-    output.write_text(header + yaml.safe_dump(data, sort_keys=False))
+    with output.open("w") as stream:
+        stream.write(header)
+        yaml.dump(data, stream)
     return output
 
 

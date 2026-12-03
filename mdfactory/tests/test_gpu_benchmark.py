@@ -251,6 +251,8 @@ def test_min_speed_outside_unit_interval_is_rejected():
 def test_report_names_the_sharing_its_speedup_and_production_time():
     trials = [*_trials(), GpuTrial(16, None)]
     report = format_report(trials, recommend(trials, 0.5, gpus_per_job=4), production_ns=100.0)
+    assert "CPUs/copy" in report
+    assert "CPUs/sim" not in report
     assert "failed" in report
     assert "3.20x" in report
     assert "Recommended: 4 simulation(s) per GPU, 160.0 ns/day per GPU, each at 80%" in report

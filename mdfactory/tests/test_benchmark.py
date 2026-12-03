@@ -166,6 +166,37 @@ def test_tpr_build_passes_an_empty_dependency_list_to_parsl(tmp_path, monkeypatc
     assert captured["inputs"] == []
 
 
+def test_campaign_config_preserves_quotes_block_style_and_comments(tmp_path):
+    text = """# keep me
+provider: slurm
+account: chem
+walltime: "1h"
+mem: "64G"
+environment:
+  extra_init: >-
+    source /etc/a.sh;
+    source /etc/b.sh;
+    module load gromacs
+cpu_affinity: none
+"""
+    slurm = tmp_path / "in.yaml"
+    slurm.write_text(text)
+    out = write_campaign_config(
+        slurm, {"cpus_per_node": 8}, tmp_path / "out.yaml", "# header\n", "start-mps"
+    )
+
+    result = out.read_text()
+    assert result.startswith("# header\n# keep me\n")
+    assert 'walltime: "1h"' in result
+    assert 'mem: "64G"' in result
+    assert (
+        "extra_init: >-\n"
+        "    start-mps; source /etc/a.sh;\n"
+        "    source /etc/b.sh;\n"
+        "    module load gromacs\n"
+    ) in result
+
+
 def test_campaign_config_never_overwrites_the_input(tmp_path):
     slurm = _write(tmp_path / "in.yaml", _slurm())
     with pytest.raises(BenchmarkError):

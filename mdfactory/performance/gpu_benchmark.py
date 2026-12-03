@@ -250,15 +250,16 @@ def format_report(trials: list[GpuTrial], rec: Sharing, production_ns: float | N
     """Render the sweep table and the recommended GPU sharing."""
     base = rec.per_sim_ns / rec.speed
     lines = [
-        f"{'sims/GPU':>8} {'ns/day each':>12} {'GPU ns/day':>10} {'speedup':>8} {'CPUs/sim':>8}"
+        f"{'sims/GPU':>8}  {'ns/day each':>12}  {'GPU ns/day':>10}  "
+        f"{'speedup':>8}  {'CPUs/copy':>9}"
     ]
     for t in trials:
         if t.per_sim_ns is None:
-            lines.append(f"{t.sims:>8} {'failed':>12}")
+            lines.append(f"{t.sims:>8}  {'failed':>12}")
             continue
         lines.append(
-            f"{t.sims:>8} {t.per_sim_ns:>12.2f} {t.aggregate:>10.1f} "
-            f"{t.aggregate / base:>7.2f}x {t.cpus_per_sim:>8}"
+            f"{t.sims:>8}  {t.per_sim_ns:>12.2f}  {t.aggregate:>10.1f}  "
+            f"{t.aggregate / base:>7.2f}x  {t.cpus_per_sim:>9}"
         )
     lines.append(
         f"Recommended: {rec.sims} simulation(s) per GPU, {rec.aggregate:.1f} ns/day per GPU, "

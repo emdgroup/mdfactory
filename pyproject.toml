@@ -30,6 +30,7 @@ dependencies = [
     "pydantic>=2.0",
     "PyYAML",
     "questionary",
+    "ruamel.yaml>=0.18",
     "scipy",
 ]
 
