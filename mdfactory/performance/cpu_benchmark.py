@@ -220,8 +220,12 @@ def run_sweep(
     with parsl_session(allocation):
         build_tpr(sim_dir, root)
         run_trial = python_app(_trial)
-        futures = {
-            n: run_trial(str(d), n, trial_script(d, n, allocation.gmx_binary, minutes))
-            for n, d in trial_dirs.items()
-        }
-        return [_result_or_failure(f, n, trial_dirs[n]) for n, f in futures.items()]
+        trials = []
+        for n, trial_dir in trial_dirs.items():
+            # One at a time: every trial is pinned from the node's first core, so
+            # running them together would make each core count contend with the others.
+            future = run_trial(
+                str(trial_dir), n, trial_script(trial_dir, n, allocation.gmx_binary, minutes)
+            )
+            trials.append(_result_or_failure(future, n, trial_dir))
+        return trials

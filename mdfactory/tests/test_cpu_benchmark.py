@@ -21,6 +21,7 @@ from mdfactory.performance.cpu_benchmark import (
     freeze_config,
     prepare_sweep,
     recommend,
+    run_sweep,
     trial_script,
 )
 
@@ -215,3 +216,47 @@ def test_cli_rejects_a_local_config_with_a_clear_error(tmp_path):
     slurm.write_text("provider: local\n")
     with pytest.raises(SystemExit):
         benchmark(_equilibrated(tmp_path), slurm)
+
+
+def test_sweep_waits_for_each_trial_before_starting_the_next(tmp_path, monkeypatch):
+    events = []
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Future:
+        def __init__(self, cpus):
+            self.cpus = cpus
+
+        def result(self):
+            events.append(("done", self.cpus))
+            return Trial(self.cpus, 10.0, 8)
+
+    def app(fn):
+        def submit(trial_dir, cpus, script):
+            events.append(("submit", cpus))
+            return Future(cpus)
+
+        return submit
+
+    monkeypatch.setattr("parsl.python_app", app)
+    monkeypatch.setattr("mdfactory.orchestration.session.parsl_session", lambda config: Session())
+    monkeypatch.setattr("mdfactory.performance.cpu_benchmark.build_tpr", lambda sim, root: None)
+    monkeypatch.setattr("mdfactory.performance.cpu_benchmark.trial_script", lambda *args: "run")
+
+    allocation = _slurm_config(cpus_per_node=8, gmx_binary="gmx")
+    trials = run_sweep(_equilibrated(tmp_path), allocation, [1, 2, 4], 1.0)
+
+    assert [t.cpus for t in trials] == [1, 2, 4]
+    assert events == [
+        ("submit", 1),
+        ("done", 1),
+        ("submit", 2),
+        ("done", 2),
+        ("submit", 4),
+        ("done", 4),
+    ]
