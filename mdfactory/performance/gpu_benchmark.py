@@ -8,10 +8,9 @@ ns/day whose copies keep a minimum fraction of the single-copy throughput.
 The written config runs that many simulations on each GPU of the user's job.
 
 The sweep requests one GPU and that GPU's share of the job's CPUs, the slice
-of a node one GPU gets in the campaign. Each copy is pinned to its own
-contiguous part of those CPUs, the placement Parsl's ``cpu_affinity: block``
-gives packed campaign workers. With more than one copy, CUDA MPS shares the
-GPU between them.
+of a node one GPU gets in the campaign. Each copy runs on one CPU, the
+placement Parsl's ``cpu_affinity: block`` gives packed campaign workers. With
+more than one copy, CUDA MPS shares the GPU between them.
 """
 
 from __future__ import annotations
@@ -64,7 +63,6 @@ class GpuTrial:
 
     sims: int
     per_sim_ns: float | None
-    cpus_per_sim: int = 0
 
     @property
     def aggregate(self) -> float | None:
@@ -79,7 +77,6 @@ class Sharing:
     sims: int
     per_sim_ns: float
     speed: float
-    cpus_per_sim: int
     gpus_per_job: int
 
     @property
@@ -102,22 +99,8 @@ def gpu_count(gres: str) -> tuple[str, int]:
     raise BenchmarkError(f"Cannot read a GPU count from gres {gres!r}.")
 
 
-def core_slices(available: list[int], sims: int) -> list[list[int]]:
-    """Split ``available`` into ``sims`` contiguous slices of equal size.
-
-    Leftover cores at the end stay unused so every copy gets the same count.
-    """
-    if sims < 1 or sims > len(available):
-        raise BenchmarkError(
-            f"Cannot run {sims} simulations on {len(available)} cores; "
-            "raise cpus_per_node or lower the swept simulation counts."
-        )
-    size = len(available) // sims
-    return [available[i * size : (i + 1) * size] for i in range(sims)]
-
-
-def copy_script(copy_dir: Path, cpus: int, gmx_binary: str, minutes: float, mps: bool) -> str:
-    """Return one copy's GPU production mdrun script, time-boxed to ``minutes``.
+def copy_script(copy_dir: Path, gmx_binary: str, minutes: float, mps: bool) -> str:
+    """Return one copy's GPU production mdrun script on one CPU, time-boxed to ``minutes``.
 
     With ``mps`` the script exports the MPS directories first, so its CUDA
     context joins the daemon the trial started instead of time-slicing.
@@ -128,7 +111,7 @@ def copy_script(copy_dir: Path, cpus: int, gmx_binary: str, minutes: float, mps:
     script = _build_mdrun_script(
         "bench",
         str(copy_dir),
-        ntasks=cpus,
+        ntasks=1,
         pme_gpu=STAGE_BY_NAME["Production"].supports_pme_gpu,
         gmx_binary=gmx_binary,
         extra_flags=mdrun_time_box(minutes),
@@ -160,24 +143,24 @@ def _mps(command: str, check: bool) -> None:
 
 
 def _gpu_trial(trial_dir: str, sims: int, minutes: float, gmx_binary: str, cpus: int) -> GpuTrial:
-    """Run ``sims`` copies of the production mdrun at once on the worker's GPU.
+    """Run ``sims`` copies of the production mdrun at once, one CPU each, on the GPU.
 
-    ``cpus`` is the GPU's share of the job's CPUs; an exclusive allocation can
-    expose more, but the copies only use that share. A copy without a
-    performance line fails the trial: an average over the surviving copies
-    would overstate what the GPU sustains.
+    ``cpus`` is the GPU's share of the job's CPUs and caps the number of copies.
+    A copy without a performance line fails the trial: an average over the
+    surviving copies would overstate what the GPU sustains.
     """
     root = Path(trial_dir)
-    available = sorted(os.sched_getaffinity(0))
-    if len(available) < cpus:
-        raise BenchmarkError(f"{cpus} CPUs requested but the node has {len(available)}.")
-    slices = core_slices(available[:cpus], sims)
+    available = sorted(os.sched_getaffinity(0))[:cpus]
+    if sims > len(available):
+        raise BenchmarkError(
+            f"{sims} simulations need {sims} CPUs but the GPU's share has {len(available)}."
+        )
     runs = []
-    for i, cores in enumerate(slices):
+    for i in range(sims):
         copy_dir = root / f"copy{i}"
         link_tpr(copy_dir, root.parent)
         runs.append(
-            (copy_dir, copy_script(copy_dir, len(cores), gmx_binary, minutes, sims > 1), cores)
+            (copy_dir, copy_script(copy_dir, gmx_binary, minutes, sims > 1), [available[i]])
         )
 
     if sims == 1:
@@ -192,7 +175,7 @@ def _gpu_trial(trial_dir: str, sims: int, minutes: float, gmx_binary: str, cpus:
         finally:
             _mps(MPS_STOP, check=False)
     per_sim = None if None in values else sum(values) / sims
-    return GpuTrial(sims, per_sim, len(slices[0]))
+    return GpuTrial(sims, per_sim)
 
 
 def _await_trial(future: "AppFuture", sims: int, trial_dir: Path) -> GpuTrial:
@@ -224,9 +207,7 @@ def recommend(trials: list[GpuTrial], min_speed: float, gpus_per_job: int) -> Sh
     base = min(ok, key=lambda t: t.sims).per_sim_ns
     eligible = [t for t in ok if t.per_sim_ns >= min_speed * base]
     best = max(eligible, key=lambda t: (t.aggregate, t.sims))
-    return Sharing(
-        best.sims, best.per_sim_ns, best.per_sim_ns / base, best.cpus_per_sim, gpus_per_job
-    )
+    return Sharing(best.sims, best.per_sim_ns, best.per_sim_ns / base, gpus_per_job)
 
 
 def campaign_fields(rec: Sharing) -> dict[str, object]:
@@ -234,12 +215,12 @@ def campaign_fields(rec: Sharing) -> dict[str, object]:
 
     ``available_accelerators`` stays 0 so Parsl leaves Slurm's allocated devices
     alone; the mdrun script picks one of them per worker from the sharing
-    exported by :func:`campaign_init`. Each GPU gets ``rec.sims`` workers, each
-    with its CPU slice.
+    exported by :func:`campaign_init`. Each GPU gets ``rec.sims`` workers, one
+    CPU each.
     """
     workers = rec.sims * rec.gpus_per_job
     return {
-        "cpus_per_node": rec.cpus_per_sim * workers,
+        "cpus_per_node": workers,
         "max_workers_per_node": workers,
         "available_accelerators": 0,
         "cpu_affinity": "block",
@@ -249,17 +230,13 @@ def campaign_fields(rec: Sharing) -> dict[str, object]:
 def format_report(trials: list[GpuTrial], rec: Sharing, production_ns: float | None) -> str:
     """Render the sweep table and the recommended GPU sharing."""
     base = rec.per_sim_ns / rec.speed
-    lines = [
-        f"{'sims/GPU':>8}  {'ns/day each':>12}  {'GPU ns/day':>10}  "
-        f"{'speedup':>8}  {'CPUs/copy':>9}"
-    ]
+    lines = [f"{'sims/GPU':>8}  {'ns/day each':>12}  {'GPU ns/day':>10}  {'speedup':>8}"]
     for t in trials:
         if t.per_sim_ns is None:
             lines.append(f"{t.sims:>8}  {'failed':>12}")
             continue
         lines.append(
-            f"{t.sims:>8}  {t.per_sim_ns:>12.2f}  {t.aggregate:>10.1f}  "
-            f"{t.aggregate / base:>7.2f}x  {t.cpus_per_sim:>9}"
+            f"{t.sims:>8}  {t.per_sim_ns:>12.2f}  {t.aggregate:>10.1f}  {t.aggregate / base:>7.2f}x"
         )
     lines.append(
         f"Recommended: {rec.sims} simulation(s) per GPU, {rec.aggregate:.1f} ns/day per GPU, "
@@ -299,10 +276,10 @@ def prepare_sweep(
 ) -> tuple["SlurmExecutorConfig", list[int], int]:
     """Validate the inputs and return one GPU's allocation, the counts and the job's GPUs.
 
-    The config's ``cpus_per_node`` is the campaign job's CPUs for its GPUs, so
-    one GPU's share is that divided by the GPU count. The allocation is not
-    forced exclusive: Slurm then places that share next to the GPU as it will
-    for the campaign, and the worker only sees those CPUs.
+    Each copy runs on one CPU, so the swept count is capped at the GPU's share
+    of the job's CPUs: the config's ``cpus_per_node`` divided by the GPU count.
+    The allocation is not forced exclusive: Slurm then places that share next
+    to the GPU as it will for the campaign.
     """
     if not is_gpu_config(config):
         raise BenchmarkError("The GPU benchmark needs a config whose Production gres has a GPU.")

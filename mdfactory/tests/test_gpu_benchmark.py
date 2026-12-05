@@ -1,5 +1,5 @@
 # ABOUTME: Tests for the single-node GPU sharing benchmark
-# ABOUTME: Covers gres parsing, core slicing, the trial, recommendation, config and CLI
+# ABOUTME: Covers gres parsing, the one-CPU-per-copy trial, recommendation, config and CLI
 """Tests for mdfactory.performance.gpu_benchmark."""
 
 import os
@@ -21,7 +21,6 @@ from mdfactory.performance.gpu_benchmark import (
     campaign_fields,
     campaign_init,
     copy_script,
-    core_slices,
     format_report,
     freeze_config,
     gpu_count,
@@ -54,8 +53,8 @@ stage_overrides:
 SHARING = [(1, 50.0), (2, 47.0), (4, 40.0), (8, 20.0)]
 
 
-def _trials(points=SHARING, cpus=8):
-    return [GpuTrial(sims, ns, cpus // sims) for sims, ns in points]
+def _trials(points=SHARING):
+    return [GpuTrial(sims, ns) for sims, ns in points]
 
 
 def _equilibrated(sim_dir: Path) -> Path:
@@ -90,33 +89,16 @@ def test_unreadable_gres_is_rejected(gres):
         gpu_count(gres)
 
 
-@pytest.mark.parametrize(
-    ("available", "sims", "expected"),
-    [
-        (list(range(8)), 2, [[0, 1, 2, 3], [4, 5, 6, 7]]),
-        (list(range(10)), 4, [[0, 1], [2, 3], [4, 5], [6, 7]]),
-        ([4, 5, 6], 1, [[4, 5, 6]]),
-    ],
-)
-def test_cores_are_split_into_contiguous_equal_slices(available, sims, expected):
-    assert core_slices(available, sims) == expected
-
-
-def test_more_simulations_than_cores_is_rejected():
-    with pytest.raises(BenchmarkError):
-        core_slices([0, 1], 4)
-
-
-def test_a_copy_runs_the_production_mdrun_on_its_visible_gpu(tmp_path):
-    script = copy_script(tmp_path, 4, "gmx", 6.0, mps=False)
-    assert "NTHR=4" in script
+def test_a_copy_runs_the_production_mdrun_on_one_cpu_and_its_visible_gpu(tmp_path):
+    script = copy_script(tmp_path, "gmx", 6.0, mps=False)
+    assert "NTHR=1" in script
     assert "-nb gpu -pme gpu -nsteps -1 -maxh 0.1000 -resethway -noconfout" in script
     assert "gpu_id" not in script
     assert MPS_ENV not in script
 
 
 def test_a_shared_copy_joins_the_trials_mps_daemon(tmp_path):
-    assert copy_script(tmp_path, 4, "gmx", 6.0, mps=True).startswith(MPS_ENV + "\n")
+    assert copy_script(tmp_path, "gmx", 6.0, mps=True).startswith(MPS_ENV + "\n")
 
 
 def test_sweep_uses_one_gpu_and_its_share_of_the_jobs_cpus(tmp_path):
@@ -187,10 +169,10 @@ def test_shared_trial_starts_mps_pins_every_copy_and_stops_mps(tmp_path, monkeyp
     trial_dir = tmp_path / "sims2"
     trial_dir.mkdir()
 
-    assert _gpu_trial(str(trial_dir), 2, 5.0, "gmx", 8) == GpuTrial(2, 47.0, 4)
+    assert _gpu_trial(str(trial_dir), 2, 5.0, "gmx", 8) == GpuTrial(2, 47.0)
     assert MPS_START in commands[0]
-    assert commands[1][:3] == ["taskset", "-c", "0,1,2,3"]
-    assert commands[2][:3] == ["taskset", "-c", "4,5,6,7"]
+    assert commands[1][:3] == ["taskset", "-c", "0"]
+    assert commands[2][:3] == ["taskset", "-c", "1"]
     assert "quit" in commands[3]
     assert (trial_dir / "copy1" / "bench.tpr").readlink() == tmp_path / "bench.tpr"
 
@@ -199,7 +181,14 @@ def test_an_exclusive_worker_only_uses_the_gpus_cpu_share(tmp_path, monkeypatch)
     _fake_node(monkeypatch, cores=64, write_logs=4)
     (tmp_path / "sims4").mkdir()
 
-    assert _gpu_trial(str(tmp_path / "sims4"), 4, 5.0, "gmx", 8) == GpuTrial(4, 47.0, 2)
+    assert _gpu_trial(str(tmp_path / "sims4"), 4, 5.0, "gmx", 8) == GpuTrial(4, 47.0)
+
+
+def test_more_simulations_than_the_gpus_cpu_share_is_rejected(tmp_path, monkeypatch):
+    _fake_node(monkeypatch, cores=64, write_logs=4)
+    (tmp_path / "sims4").mkdir()
+    with pytest.raises(BenchmarkError, match="share"):
+        _gpu_trial(str(tmp_path / "sims4"), 4, 5.0, "gmx", 2)
 
 
 def test_a_single_copy_runs_without_mps(tmp_path, monkeypatch):
@@ -231,7 +220,7 @@ def test_a_trial_fails_when_mps_cannot_start(tmp_path, monkeypatch):
 
 def test_recommendation_maximises_gpu_throughput_among_fast_enough_sharing():
     rec = recommend(_trials(), 0.5, gpus_per_job=4)
-    assert (rec.sims, rec.aggregate, rec.speed, rec.cpus_per_sim) == (4, 160.0, 0.8, 2)
+    assert (rec.sims, rec.aggregate, rec.speed) == (4, 160.0, 0.8)
 
 
 def test_a_strict_speed_floor_prefers_less_sharing():
@@ -251,8 +240,7 @@ def test_min_speed_outside_unit_interval_is_rejected():
 def test_report_names_the_sharing_its_speedup_and_production_time():
     trials = [*_trials(), GpuTrial(16, None)]
     report = format_report(trials, recommend(trials, 0.5, gpus_per_job=4), production_ns=100.0)
-    assert "CPUs/copy" in report
-    assert "CPUs/sim" not in report
+    assert "CPUs" not in report
     assert "failed" in report
     assert "3.20x" in report
     assert "Recommended: 4 simulation(s) per GPU, 160.0 ns/day per GPU, each at 80%" in report
@@ -260,10 +248,10 @@ def test_report_names_the_sharing_its_speedup_and_production_time():
     assert "4 GPUs per job: 16 simulations" in report
 
 
-def test_campaign_leaves_gpu_assignment_to_slurm():
-    rec = Sharing(sims=4, per_sim_ns=40.0, speed=0.8, cpus_per_sim=2, gpus_per_job=4)
+def test_campaign_leaves_gpu_assignment_to_slurm_and_runs_one_cpu_per_copy():
+    rec = Sharing(sims=4, per_sim_ns=40.0, speed=0.8, gpus_per_job=4)
     assert campaign_fields(rec) == {
-        "cpus_per_node": 32,
+        "cpus_per_node": 16,
         "max_workers_per_node": 16,
         "available_accelerators": 0,
         "cpu_affinity": "block",
@@ -286,13 +274,13 @@ def test_an_unshared_campaign_still_selects_its_gpu_without_mps():
 
 def test_frozen_config_keeps_the_users_job_and_environment(tmp_path):
     slurm = _config(tmp_path)
-    rec = Sharing(sims=4, per_sim_ns=40.0, speed=0.8, cpus_per_sim=2, gpus_per_job=4)
+    rec = Sharing(sims=4, per_sim_ns=40.0, speed=0.8, gpus_per_job=4)
     out = freeze_config(slurm, rec, tmp_path / "gpu.benchmark.yaml", tmp_path)
 
     config = ExecutorConfig.from_yaml(out)
     assert slurm.read_text() == GPU_YAML
     assert (config.gres, config.walltime, config.exclusive) == ("gpu:4", "24:00:00", False)
-    assert (config.cpus_per_node, config.max_workers_per_node) == (32, 16)
+    assert (config.cpus_per_node, config.max_workers_per_node) == (16, 16)
     assert config.available_accelerators == 0
     assert config.environment.modules == ["gromacs/2026"]
     assert config.environment.extra_init.endswith("; source /opt/gmx.sh")
@@ -312,7 +300,7 @@ stage_overrides:
     gres: gpu:1
 """,
     )
-    rec = Sharing(sims=2, per_sim_ns=40.0, speed=0.8, cpus_per_sim=4, gpus_per_job=1)
+    rec = Sharing(sims=2, per_sim_ns=40.0, speed=0.8, gpus_per_job=1)
     out = freeze_config(slurm, rec, tmp_path / "gpu.benchmark.yaml", tmp_path)
 
     data = yaml.safe_load(out.read_text())
@@ -333,7 +321,7 @@ def test_gpu_mdrun_selects_one_of_the_slurm_allocated_devices():
 
 
 def test_an_unshared_gpu_needs_no_mps_in_the_campaign(tmp_path):
-    rec = Sharing(sims=1, per_sim_ns=50.0, speed=1.0, cpus_per_sim=8, gpus_per_job=4)
+    rec = Sharing(sims=1, per_sim_ns=50.0, speed=1.0, gpus_per_job=4)
     out = freeze_config(_config(tmp_path), rec, tmp_path / "gpu.benchmark.yaml", tmp_path)
     assert MPS_START not in yaml.safe_load(out.read_text())["environment"]["extra_init"]
 

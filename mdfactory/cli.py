@@ -843,14 +843,13 @@ def _benchmark_gpu(
 
     allocation, counts, gpus = bench.prepare_sweep(sim_dir, config, sims, minutes)
     logger.info(
-        f"Sweep {counts} simulations on one GPU with {allocation.cpus_per_node} CPUs, "
-        f"{minutes:g} min each (walltime {allocation.walltime})"
+        f"Sweep {counts} simulations on one GPU, one CPU each, "
+        f"{minutes:g} min per trial (walltime {allocation.walltime})"
     )
     if dry_run:
         n = max(counts)
         copy_dir = sim_dir / TRIAL_ROOT / f"sims{n}" / "copy0"
-        cpus_per_sim = allocation.cpus_per_node // n
-        script = bench.copy_script(copy_dir, cpus_per_sim, allocation.gmx_binary, minutes, n > 1)
+        script = bench.copy_script(copy_dir, allocation.gmx_binary, minutes, n > 1)
         logger.info(script)
         return
     trials = bench.run_sweep(sim_dir, allocation, counts, minutes)

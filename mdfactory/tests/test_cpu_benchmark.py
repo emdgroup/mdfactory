@@ -106,10 +106,8 @@ def test_report_lists_every_trial_and_the_recommendation():
     trials = _trials([*SCALING, (16, None)])
     report = format_report(trials, recommend(trials, 0.75), production_ns=100.0)
     assert "failed" in report
-    assert (
-        "Recommended: 4 CPUs per simulation (85% efficiency), 16 simulation(s) "
-        "per configured 64-CPU node" in report
-    )
+    assert "Recommended: 4 CPUs per simulation (85% efficiency)" in report
+    assert "sims/node" not in report
     assert "~70.6 h per simulation" in report
 
 

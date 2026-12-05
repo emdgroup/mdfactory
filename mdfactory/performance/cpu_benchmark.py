@@ -111,22 +111,13 @@ def campaign_fields(rec: Recommendation) -> dict[str, object]:
 def format_report(trials: list[Trial], rec: Recommendation, production_ns: float | None) -> str:
     """Render the sweep table and the recommended allocation."""
     eff = efficiencies(trials)
-    lines = [
-        f"{'CPUs':>5}  {'ns/day':>9}  {'efficiency':>10}  {'sims/node':>9}  {'node ns/day':>11}"
-    ]
+    lines = [f"{'CPUs':>5}  {'ns/day':>9}  {'efficiency':>10}"]
     for t in trials:
         if t.ns_per_day is None:
             lines.append(f"{t.cpus:>5}  {'failed':>9}")
             continue
-        sims = rec.node_cpus // t.cpus
-        lines.append(
-            f"{t.cpus:>5}  {t.ns_per_day:>9.2f}  {eff[t.cpus]:>10.0%}  {sims:>9}  "
-            f"{sims * t.ns_per_day:>11.1f}"
-        )
-    lines.append(
-        f"Recommended: {rec.cpus} CPUs per simulation ({rec.efficiency:.0%} efficiency), "
-        f"{rec.sims_per_node} simulation(s) per configured {rec.node_cpus}-CPU node"
-    )
+        lines.append(f"{t.cpus:>5}  {t.ns_per_day:>9.2f}  {eff[t.cpus]:>10.0%}")
+    lines.append(f"Recommended: {rec.cpus} CPUs per simulation ({rec.efficiency:.0%} efficiency)")
     if production_ns:
         days = production_ns / rec.ns_per_day
         lines.append(
