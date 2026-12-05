@@ -109,7 +109,7 @@ def test_sweep_uses_one_gpu_and_its_share_of_the_jobs_cpus(tmp_path):
     assert (counts, gpus) == ([1, 2, 4], 4)
     assert (allocation.gres, allocation.cpus_per_node, allocation.nodes) == ("gpu:1", 8, 1)
     assert (allocation.max_workers_per_node, allocation.available_accelerators) == (1, 0)
-    assert allocation.walltime == "00:31:00"
+    assert allocation.walltime == "00:24:00"
 
 
 def test_sweep_keeps_the_jobs_placement_instead_of_taking_a_whole_node(tmp_path):

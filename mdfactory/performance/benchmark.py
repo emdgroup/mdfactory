@@ -26,10 +26,10 @@ from ruamel.yaml.scalarstring import FoldedScalarString, ScalarString
 if TYPE_CHECKING:
     from mdfactory.orchestration.config import ExecutorConfig, SlurmExecutorConfig
 
-#: Per-trial start-up/teardown and one-off worker start + grompp, in minutes.
+#: Per-trial start-up/teardown, and one-off worker start + grompp, in minutes.
 #: Estimates, padded so the sweep allocation is not killed before the last trial.
 TRIAL_OVERHEAD_MINUTES = 2
-SETUP_MINUTES = 10
+SETUP_MINUTES = 3
 
 TRIAL_ROOT = ".benchmark"
 TRIAL_TPR = "bench.tpr"

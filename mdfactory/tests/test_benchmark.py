@@ -103,7 +103,7 @@ def test_a_sweep_allocation_is_one_worker_on_one_node_for_every_trial():
     )
     allocation = sweep_allocation(config, 4, 5.0, cpus_per_node=8)
     assert (allocation.nodes, allocation.max_blocks, allocation.max_workers_per_node) == (1, 1, 1)
-    assert (allocation.cpus_per_node, allocation.walltime) == (8, "00:38:00")
+    assert (allocation.cpus_per_node, allocation.walltime) == (8, "00:31:00")
     assert (allocation.gmx_binary, allocation.exclusive, allocation.retries) == ("gmx", True, 0)
 
 

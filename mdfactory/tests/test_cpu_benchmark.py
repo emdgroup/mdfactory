@@ -133,7 +133,7 @@ def test_sweep_runs_on_one_exclusive_node_sized_to_the_configured_node(tmp_path)
     assert counts == [1, 2, 4, 8]
     assert (allocation.nodes, allocation.cpus_per_node, allocation.exclusive) == (1, 8, True)
     assert (allocation.max_workers_per_node, allocation.max_blocks) == (1, 1)
-    assert allocation.walltime == "00:38:00"
+    assert allocation.walltime == "00:31:00"
 
 
 def test_an_explicit_sweep_does_not_shrink_the_campaign_node(tmp_path):
