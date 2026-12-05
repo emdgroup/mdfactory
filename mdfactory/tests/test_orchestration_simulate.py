@@ -523,13 +523,13 @@ def test_resolve_thread_count_expr_nproc_fallback():
 def test_resolve_gpu_flags_gpu_and_pme_gpu():
     """GPU mode with PME-on-GPU emits correct GPU flags."""
     flags = _resolve_gpu_flags(has_gpu=True, pme_gpu=True)
-    assert flags == "-nb gpu -pme gpu -gpu_id $GPU_ID"
+    assert flags == "-nb gpu -pme gpu"
 
 
 def test_resolve_gpu_flags_gpu_no_pme():
     """GPU mode with PME-on-CPU (e.g. EM) emits -pme cpu."""
     flags = _resolve_gpu_flags(has_gpu=True, pme_gpu=False)
-    assert flags == "-nb gpu -pme cpu -gpu_id $GPU_ID"
+    assert flags == "-nb gpu -pme cpu"
 
 
 def test_resolve_gpu_flags_no_gpu():
@@ -581,11 +581,10 @@ def test_assemble_mdrun_command_gpu_tmpi():
         "prod",
         "-cpi prod.cpt -append",
         "-ntmpi 1 -ntomp $NTHR",
-        "-nb gpu -pme gpu -gpu_id $GPU_ID",
+        "-nb gpu -pme gpu",
     )
     assert cmd == (
-        "gmx mdrun -deffnm prod -cpi prod.cpt -append "
-        "-ntmpi 1 -ntomp $NTHR -nb gpu -pme gpu -gpu_id $GPU_ID"
+        "gmx mdrun -deffnm prod -cpi prod.cpt -append -ntmpi 1 -ntomp $NTHR -nb gpu -pme gpu"
     )
 
 
@@ -2055,3 +2054,21 @@ def test_run_simulations_clean_dry_run_preserves_files(tmp_path):
     # Still returns a work plan (dry-run shows what would run)
     plan_items = [r for r in results if "sim_dir" in r]
     assert len(plan_items) == 1
+
+
+def test_mdrun_extra_flags_are_appended_to_the_command():
+    script = _build_mdrun_script(
+        "bench", "/sim", disable_gpu=True, gmx_binary="gmx", extra_flags="-maxh 0.1"
+    )
+    assert "gmx mdrun -deffnm bench -nt $NTHR -maxh 0.1" in script.splitlines()
+
+
+def test_mdrun_without_extra_flags_is_unchanged():
+    assert "-maxh" not in _build_mdrun_script("prod", "/sim", gmx_binary="gmx")
+
+
+def test_gpu_mdrun_relies_on_visible_devices_instead_of_a_physical_gpu_id():
+    script = _build_mdrun_script("prod", "/sim", gmx_binary="gmx")
+    assert "-nb gpu -pme gpu" in script
+    assert "gpu_id" not in script
+    assert "GPU_ID" not in script

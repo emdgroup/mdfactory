@@ -800,6 +800,135 @@ def apply_settings(
         sys.exit(1)
 
 
+def _benchmark_cpu(
+    sim_dir: Path,
+    slurm: Path,
+    config: "ExecutorConfig",
+    cpus: list[int] | None,
+    efficiency: float,
+    minutes: float,
+    output: Path,
+    dry_run: bool,
+) -> None:
+    from .performance import cpu_benchmark as bench
+    from .performance.benchmark import TRIAL_ROOT, production_ns
+
+    allocation, counts = bench.prepare_sweep(sim_dir, config, cpus, minutes)
+    logger.info(
+        f"Sweep {counts} CPUs, {minutes:g} min each, on one exclusive node "
+        f"(walltime {allocation.walltime})"
+    )
+    if dry_run:
+        trial_dir = sim_dir / TRIAL_ROOT / f"cpus{max(counts)}"
+        logger.info(bench.trial_script(trial_dir, max(counts), allocation.gmx_binary, minutes))
+        return
+    trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
+    rec = bench.recommend(trials, efficiency)
+    print(bench.format_report(trials, rec, production_ns(sim_dir)))
+    bench.freeze_config(slurm, rec, output, sim_dir)
+
+
+def _benchmark_gpu(
+    sim_dir: Path,
+    slurm: Path,
+    config: "ExecutorConfig",
+    sims: list[int] | None,
+    min_speed: float,
+    minutes: float,
+    output: Path,
+    dry_run: bool,
+) -> None:
+    from .performance import gpu_benchmark as bench
+    from .performance.benchmark import TRIAL_ROOT, production_ns
+
+    allocation, counts, gpus = bench.prepare_sweep(sim_dir, config, sims, minutes)
+    logger.info(
+        f"Sweep {counts} simulations on one GPU, one CPU each, "
+        f"{minutes:g} min per trial (walltime {allocation.walltime})"
+    )
+    if dry_run:
+        n = max(counts)
+        copy_dir = sim_dir / TRIAL_ROOT / f"sims{n}" / "copy0"
+        script = bench.copy_script(copy_dir, allocation.gmx_binary, minutes, n > 1)
+        logger.info(script)
+        return
+    trials = bench.run_sweep(sim_dir, allocation, counts, minutes)
+    rec = bench.recommend(trials, min_speed, gpus)
+    print(bench.format_report(trials, rec, production_ns(sim_dir)))
+    bench.freeze_config(slurm, rec, output, sim_dir)
+
+
+@app.command(name="benchmark", group="Simulation")
+def benchmark(
+    source: Annotated[Path, Parameter(help="Equilibrated simulation directory (NPT done)")],
+    slurm: Annotated[Path, Parameter(help="SLURM config YAML to benchmark and extend")],
+    cpus: Annotated[
+        list[int] | None,
+        Parameter(
+            help="CPUs per simulation to sweep, CPU configs (default: doubling to cpus_per_node)",
+            consume_multiple=True,
+        ),
+    ] = None,
+    sims: Annotated[
+        list[int] | None,
+        Parameter(
+            help="Simulations per GPU to sweep, GPU configs (default: 1 2 4 8 16)",
+            consume_multiple=True,
+        ),
+    ] = None,
+    efficiency: Annotated[float, Parameter(help="Minimum parallel efficiency (CPU)")] = 0.75,
+    min_speed: Annotated[
+        float, Parameter(help="Minimum fraction of single-run speed per copy (GPU)")
+    ] = 0.5,
+    minutes: Annotated[float, Parameter(help="Wall time per trial in minutes")] = 5.0,
+    output: Annotated[
+        Path | None, Parameter(help="Campaign config to write (default: <slurm>.benchmark.yaml)")
+    ] = None,
+    dry_run: Annotated[bool, Parameter(help="Show the plan without submitting")] = False,
+):
+    """Benchmark one equilibrated system and write a campaign-ready SLURM config.
+
+    The config selects what is measured. A CPU config sweeps CPUs per
+    simulation on one exclusive node and recommends the highest count at or
+    above ``--efficiency``. A config whose Production stage requests a GPU
+    sweeps simulations sharing one GPU and recommends the count with the best
+    aggregate throughput whose copies keep ``--min-speed`` of single-run speed.
+
+    The written config copies ``--slurm`` and adds the benchmarked allocation
+    and CPU pinning; ``--slurm`` itself is never modified.
+
+    Examples
+    --------
+    ::
+
+        mdfactory benchmark output_dir/abc123 --slurm cpu.yaml
+        mdfactory benchmark output_dir/abc123 --slurm gpu.yaml --sims 1 2 4 8
+        mdfactory simulate output_dir/ --slurm gpu.benchmark.yaml --stages Production
+
+    """
+    from .orchestration import ExecutorConfig
+    from .performance.benchmark import BenchmarkError, is_gpu_config
+
+    sim_dir = source.resolve()
+    output = output or slurm.with_suffix(".benchmark.yaml")
+    try:
+        config = ExecutorConfig.from_yaml(slurm)
+        if is_gpu_config(config):
+            if cpus:
+                raise BenchmarkError("--cpus applies to CPU configs; use --sims for GPU sharing.")
+            _benchmark_gpu(sim_dir, slurm, config, sims, min_speed, minutes, output, dry_run)
+        else:
+            if sims:
+                raise BenchmarkError("--sims applies to GPU configs; use --cpus for CPU scaling.")
+            _benchmark_cpu(sim_dir, slurm, config, cpus, efficiency, minutes, output, dry_run)
+    except BenchmarkError as exc:
+        logger.error(str(exc))
+        sys.exit(1)
+    if not dry_run:
+        print(f"Campaign config written to {output}")
+        print(f"  mdfactory simulate <output_dir> --slurm {output} --stages Production")
+
+
 @app.command(name="clean")
 def clean(parameters: bool = True, database: bool = True):
     import shutil

@@ -157,7 +157,8 @@ stage_overrides:
 | `exclusive` | Whole-node allocation (`--exclusive`); `false` allocates only requested resources | `false` |
 | `max_workers_per_node` | Parallel tasks per node | `1` |
 | `max_blocks` | Max concurrent SLURM allocations | `1` |
-| `available_accelerators` | GPU count or device IDs for `CUDA_VISIBLE_DEVICES` | `0` |
+| `cpu_affinity` | `"block"` pins each worker to its own contiguous cores (set by `mdfactory benchmark`) | `"none"` |
+| `available_accelerators` | Workers that get a GPU: a count Parsl spreads evenly over the node's physical GPUs (so 8 on 4 GPUs gives 2 per GPU), or explicit device IDs; sets `CUDA_VISIBLE_DEVICES` per worker. Benchmark-written GPU configs leave this at 0 and select from Slurm's allocated devices at runtime instead | `0` |
 | `retries` | Infrastructure retry count (OOM, timeout, preemption) | `3` |
 | `max_rescue` | Rescue tiers for physics failures (same as `--max-rescue`) | `3` |
 | `gmx_binary` | `"auto"`, `"gmx"`, or `"gmx_mpi"` | `"auto"` |

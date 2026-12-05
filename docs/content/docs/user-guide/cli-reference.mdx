@@ -114,6 +114,41 @@ mdfactory simulate output_dir/ --clean --stages Production --slurm gpu.yaml
 mdfactory simulate output_dir/ --clean --dry-run
 ```
 
+### `mdfactory benchmark`
+
+Find the resource allocation for a campaign and write a SLURM config that runs the campaign that way. Single node. A CPU config sweeps CPUs per simulation; a config whose Production stage requests a GPU sweeps simulations sharing one GPU.
+
+```bash
+mdfactory benchmark <equilibrated_sim_dir> --slurm <config.yaml> [options]
+```
+
+The system must have finished NPT (`mdfactory simulate <dir> --stages EM NVT NPT`). The benchmark builds the production TPR once and runs the production `mdrun` at each point on one exclusive node or GPU, pinned to contiguous cores and timed over the second half of a fixed wall time.
+
+**CPU configs.** Parallel efficiency is the speedup over the smallest swept count divided by the core ratio. The recommendation is the highest count at or above `--efficiency`. The written config sets `cpus_per_node`, `max_workers_per_node` and `cpu_affinity: block` so that each node runs as many simulations of the recommended size as fit, each on its own contiguous cores (plus `exclusive: true` when several share a node).
+
+**GPU configs.** The sweep runs on one GPU with that GPU's share of `cpus_per_node` (`cpus_per_node` divided by the GPU count in `gres`). Each point runs N concurrent copies of the production `mdrun` on that GPU, one CPU per copy, so N cannot exceed the GPU's CPU share; with N > 1, CUDA MPS is started for the trial. The recommendation is the N with the highest aggregate ns/day whose copies keep at least `--min-speed` of single-copy throughput. The written config keeps your `gres`, sets `max_workers_per_node` to N per GPU and leaves `available_accelerators` at 0 so Slurm's allocated devices are preserved; each worker picks its GPU from those devices at runtime. It enables `cpu_affinity: block` and, when N > 1, starts MPS once per job ahead of your own `environment.extra_init`; a job whose MPS cannot start fails instead of running slower.
+
+Options:
+
+- `--slurm` — SLURM config to benchmark with; it is read, never modified (required)
+- `--cpus` — CPUs per simulation to sweep for CPU configs (default: `1 2 4 …` doubling up to the config's `cpus_per_node`, which should be the node's CPU count)
+- `--sims` — simulations per GPU to sweep for GPU configs (default: `1 2 4 8 16`)
+- `--efficiency` — minimum parallel efficiency for CPU configs (default: `0.75`)
+- `--min-speed` — minimum fraction of single-copy speed for GPU configs (default: `0.5`)
+- `--minutes` — wall time per point (default: `5`)
+- `--output` — campaign config to write (default: `<slurm>.benchmark.yaml`)
+- `--dry-run` — print the plan without submitting
+
+The Production `cpus_per_node` override is replaced by the benchmarked count; other stages keep their per-worker CPU count. Trial outputs stay in `<sim_dir>/.benchmark/`.
+
+```bash
+mdfactory benchmark output_dir/abc123 --slurm cpu.yaml
+mdfactory simulate output_dir/ --slurm cpu.benchmark.yaml --stages Production
+
+mdfactory benchmark output_dir/abc123 --slurm gpu.yaml --sims 1 2 4 8
+mdfactory simulate output_dir/ --slurm gpu.benchmark.yaml --stages Production
+```
+
 ## Configuration commands
 
 ### `mdfactory config slurm`
